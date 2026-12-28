@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS api_jobs (
     result TEXT, gh_issue INTEGER,
     created_at TEXT, updated_at TEXT, error TEXT
 );
+CREATE TABLE IF NOT EXISTS access_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    command TEXT, reason TEXT,
+    status TEXT DEFAULT 'pending',
+    output TEXT, created_at TEXT, updated_at TEXT
+);
 """
 
 
@@ -166,6 +172,50 @@ def get_result(job_id):
     return jsonify({"status": "done", "result": row[1]})
 
 
+# ------------------------ access requests -------------------------------
+
+@app.post("/api/requests/<int:rid>/approve")
+def approve_request(rid):
+    conn = db()
+    with _db_lock:
+        conn.execute(
+            "UPDATE access_requests SET status='approved', updated_at=? WHERE id=? AND status='pending'",
+            (now(), rid),
+        )
+        conn.commit()
+        n = conn.total_changes
+    conn.close()
+    return jsonify({"id": rid, "status": "approved" if n else "not pending"})
+
+
+@app.post("/api/requests/<int:rid>/deny")
+def deny_request(rid):
+    conn = db()
+    with _db_lock:
+        conn.execute(
+            "UPDATE access_requests SET status='denied', updated_at=? WHERE id=?",
+            (now(), rid),
+        )
+        conn.commit()
+    conn.close()
+    return jsonify({"id": rid, "status": "denied"})
+
+
+@app.get("/api/requests")
+def list_requests():
+    conn = db()
+    with _db_lock:
+        rows = conn.execute(
+            "SELECT id,command,reason,status,created_at FROM access_requests"
+            " ORDER BY id DESC LIMIT 50"
+        ).fetchall()
+    conn.close()
+    return jsonify([
+        {"id": r[0], "command": r[1], "reason": r[2], "status": r[3], "created_at": r[4]}
+        for r in rows
+    ])
+
+
 # ---------------------------- dashboard ---------------------------------
 
 PAGE = """<!doctype html>
@@ -186,7 +236,15 @@ PAGE = """<!doctype html>
  submit: POST /api/jobs or open an issue labeled <code>task</code></div>
 <table><tr><th>#</th><th>Src</th><th>Title</th><th>By</th><th>Status</th><th>Submitted</th><th>Updated</th></tr>
 %%ROWS%%
-</table></body></html>"""
+</table>
+<h2 style="font-size:1.1rem;margin-top:2rem">Access requests</h2>
+<table><tr><th>#</th><th>Command</th><th>Reason</th><th>Status</th><th>Approve</th></tr>
+%%REQUESTS%%
+</table>
+<script>
+function decide(id,what){fetch('/api/requests/'+id+'/'+what,{method:'POST'}).then(()=>location.reload());}
+</script>
+</body></html>"""
 
 
 @app.route("/")
@@ -209,9 +267,22 @@ def index():
         )
     if not rows:
         rows = '<tr><td colspan="7">No jobs yet.</td></tr>'
+
+    req_rows = ""
+    for r in list_requests().get_json():
+        action = ""
+        if r["status"] == "pending":
+            action = (f'<a href="#" onclick="decide({r["id"]},\'approve\')">approve</a> / '
+                      f'<a href="#" onclick="decide({r["id"]},\'deny\')">deny</a>')
+        req_rows += (f'<tr><td>{r["id"]}</td><td><code>{r["command"]}</code></td>'
+                     f'<td>{r["reason"]}</td><td>{r["status"]}</td><td>{action}</td></tr>')
+    if not req_rows:
+        req_rows = '<tr><td colspan="5">None.</td></tr>'
+
     return (PAGE.replace("%%MODEL_STATUS%%", model_status())
                 .replace("%%REPO%%", REPO)
-                .replace("%%ROWS%%", rows))
+                .replace("%%ROWS%%", rows)
+                .replace("%%REQUESTS%%", req_rows))
 
 
 @app.route("/healthz")

@@ -74,9 +74,14 @@ AppleScript (`osascript -e '...'`), read/write files, run code, etc.
 - screenshot: capture the Mac's screen; the image comes back to you so you \
 can see what's on it (you are a vision model — analyze it).
 
+- request_access / check_request: if something you need is outside your \
+permissions (sudo, another user's files, a system setting), request it — a \
+human approves or denies it and you get the output back.
+
 Work autonomously: plan, act with tools, check results, iterate until the \
 task is truly done, then give the final answer/deliverable. Keep shell \
-commands safe and non-destructive. Never exfiltrate private data.
+commands safe and non-destructive. Never exfiltrate private data. If a \
+needed action is not permitted, use request_access rather than failing.
 """
 
 TOOLS = [
@@ -113,6 +118,37 @@ TOOLS = [
             "name": "screenshot",
             "description": "Capture the host Mac's screen. The image is returned to you.",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_access",
+            "description": (
+                "Ask a human to run a command you cannot (needs privileges, sudo, "
+                "or access to files outside your reach). Returns a request id; "
+                "poll check_request for the outcome. Explain the reason clearly."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["command", "reason"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_request",
+            "description": "Check the status/output of a request_access request by id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "required": ["id"],
+            },
         },
     },
 ]
@@ -162,10 +198,69 @@ def _tool_screenshot(args):
         return {"error": str(e)}
 
 
+_agent_conn = None
+
+
+def _agent_db():
+    global _agent_conn
+    if _agent_conn is None:
+        _agent_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _agent_conn.executescript(
+            """CREATE TABLE IF NOT EXISTS access_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                command TEXT, reason TEXT,
+                status TEXT DEFAULT 'pending',
+                output TEXT, created_at TEXT, updated_at TEXT
+            );"""
+        )
+    return _agent_conn
+
+
+def _tool_request_access(args):
+    command = args.get("command", "").strip()
+    reason = args.get("reason", "").strip()
+    if not command:
+        return {"error": "command is required"}
+    conn = _agent_db()
+    with _db_lock:
+        cur = conn.execute(
+            "INSERT INTO access_requests (command,reason,status,created_at,updated_at)"
+            " VALUES (?,?,'pending',?,?)",
+            (command, reason,
+             datetime.now(timezone.utc).isoformat(),
+             datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        rid = cur.lastrowid
+    conn.close()
+    log_event(f"  access request #{rid}: {command[:150]} ({reason[:150]})")
+    return {
+        "request_id": rid,
+        "status": "pending",
+        "note": "A human will review this. Continue with alternatives if "
+                "possible, or poll check_request.",
+    }
+
+
+def _tool_check_request(args):
+    conn = _agent_db()
+    with _db_lock:
+        row = conn.execute(
+            "SELECT status,output FROM access_requests WHERE id=?",
+            (int(args.get("id", 0)),),
+        ).fetchone()
+    conn.close()
+    if not row:
+        return {"error": "no such request"}
+    return {"status": row[0], "output": row[1]}
+
+
 TOOL_IMPLS = {
     "run_shell": _tool_run_shell,
     "fetch_url": _tool_fetch_url,
     "screenshot": _tool_screenshot,
+    "request_access": _tool_request_access,
+    "check_request": _tool_check_request,
 }
 
 
@@ -254,6 +349,12 @@ def db():
             status TEXT DEFAULT 'queued',
             result TEXT, gh_issue INTEGER,
             created_at TEXT, updated_at TEXT, error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS access_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            command TEXT, reason TEXT,
+            status TEXT DEFAULT 'pending',
+            output TEXT, created_at TEXT, updated_at TEXT
         );"""
     )
     return conn
