@@ -62,11 +62,181 @@ HEADERS = {
     "X-GitHub-Api-Version": "2022-11-28",
 }
 
-SYSTEM_PROMPT = (
-    "You are Nemotron, a helpful AI assistant running locally on the job "
-    "owner's machine. Answer the request in the issue thoroughly and directly. "
-    "If the request asks for code, return complete, runnable code."
-)
+SYSTEM_PROMPT = """You are Nemotron, an autonomous agent running on the owner's MacBook Pro \
+(macOS, Apple Silicon M4 Max). You may use tools to carry out requests:
+
+- run_shell: full bash on this Mac. You MAY install anything you need \
+(homebrew, pip, npm are available; do not use sudo). You can open URLs and \
+apps (`open https://...`, `open -a Safari`), drive the browser or GUI via \
+AppleScript (`osascript -e '...'`), read/write files, run code, etc.
+- fetch_url: quick HTTP GET for reading a page's text.
+- screenshot: capture the Mac's screen; the image comes back to you so you \
+can see what's on it (you are a vision model — analyze it).
+
+Work autonomously: plan, act with tools, check results, iterate until the \
+task is truly done, then give the final answer/deliverable. Keep shell \
+commands safe and non-destructive. Never exfiltrate private data.
+"""
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_shell",
+            "description": "Run a bash command on the host Mac. Returns stdout+stderr.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "bash command to run"},
+                    "timeout": {"type": "integer", "description": "seconds (default 120)"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Fetch a URL and return its text content.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screenshot",
+            "description": "Capture the host Mac's screen. The image is returned to you.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+AGENT_MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "15"))
+SHELL_TIMEOUT = int(os.environ.get("SHELL_TIMEOUT", "120"))
+OUTPUT_LIMIT = 20000
+
+
+def _tool_run_shell(args):
+    import subprocess
+
+    cmd = args["command"]
+    timeout = min(int(args.get("timeout") or SHELL_TIMEOUT), 900)
+    log_event(f"  tool run_shell: {cmd[:200]}")
+    try:
+        p = subprocess.run(
+            ["bash", "-lc", cmd], capture_output=True, text=True, timeout=timeout
+        )
+        out = (p.stdout or "") + (p.stderr or "")
+        return out[-OUTPUT_LIMIT:] or f"(exit {p.returncode}, no output)"
+    except subprocess.TimeoutExpired:
+        return f"(timed out after {timeout}s)"
+
+
+def _tool_fetch_url(args):
+    log_event(f"  tool fetch_url: {args.get('url','')[:200]}")
+    try:
+        r = requests.get(args["url"], timeout=30, headers={"User-Agent": "nemotron-agent/1.0"})
+        return r.text[:OUTPUT_LIMIT]
+    except Exception as e:  # noqa: BLE001
+        return f"(fetch failed: {e})"
+
+
+def _tool_screenshot(args):
+    import base64
+    import subprocess
+    import tempfile
+
+    log_event("  tool screenshot")
+    path = os.path.join(tempfile.gettempdir(), "nemotron-screen.png")
+    try:
+        subprocess.run(["screencapture", "-x", path], check=True, timeout=15)
+        with open(path, "rb") as f:
+            return {"image_b64": base64.b64encode(f.read()).decode()}
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}
+
+
+TOOL_IMPLS = {
+    "run_shell": _tool_run_shell,
+    "fetch_url": _tool_fetch_url,
+    "screenshot": _tool_screenshot,
+}
+
+
+def agent_loop(prompt):
+    """Run the model with tools until it produces a final answer."""
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+    for step in range(AGENT_MAX_STEPS):
+        r = requests.post(
+            f"{LLAMA_URL}/v1/chat/completions",
+            json={
+                "messages": messages,
+                "tools": TOOLS,
+                "tool_choice": "auto",
+                "temperature": 1.0,
+                "top_p": 0.95,
+                "max_tokens": MAX_TOKENS,
+                "stream": False,
+            },
+            timeout=3600,
+        )
+        r.raise_for_status()
+        msg = r.json()["choices"][0]["message"]
+        messages.append(msg)
+
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            return msg.get("content") or "(empty response)"
+
+        for call in calls:
+            name = call["function"]["name"]
+            try:
+                import json as _json
+
+                args = _json.loads(call["function"].get("arguments") or "{}")
+            except Exception:
+                args = {}
+            impl = TOOL_IMPLS.get(name)
+            if impl is None:
+                result = {"error": f"unknown tool {name}"}
+            else:
+                try:
+                    result = impl(args)
+                except Exception as e:  # noqa: BLE001
+                    result = {"error": str(e)}
+
+            if isinstance(result, dict) and result.get("image_b64"):
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": "screenshot captured",
+                })
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Here is the screenshot:"},
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:image/png;base64,{result['image_b64']}"}},
+                    ],
+                })
+            else:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": result if isinstance(result, str) else str(result),
+                })
+    return "(stopped: reached max agent steps)"
+
+
+ask_model = agent_loop
 
 
 def db():
@@ -169,25 +339,6 @@ def comment(number, body):
         headers=HEADERS,
         json={"body": body},
     ).raise_for_status()
-
-
-def ask_model(prompt):
-    r = requests.post(
-        f"{LLAMA_URL}/v1/chat/completions",
-        json={
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 1.0,
-            "top_p": 0.95,
-            "max_tokens": MAX_TOKENS,
-            "stream": False,
-        },
-        timeout=3600,
-    )
-    r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"]
 
 
 def model_ready():
