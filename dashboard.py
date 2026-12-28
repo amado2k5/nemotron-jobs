@@ -181,11 +181,11 @@ PAGE = """<!doctype html>
  .done{color:#3fb950}.in-progress,.queued{color:#d29922}.failed,.rejected{color:#f85149}
 </style></head><body>
 <h1>Nemotron job runner</h1>
-<div class="model">model: <b>{model_status}</b> &middot; repo:
- <a href="https://github.com/{repo}">{repo}</a> &middot;
+<div class="model">model: <b>%%MODEL_STATUS%%</b> &middot; repo:
+ <a href="https://github.com/%%REPO%%">%%REPO%%</a> &middot;
  submit: POST /api/jobs or open an issue labeled <code>task</code></div>
 <table><tr><th>#</th><th>Src</th><th>Title</th><th>By</th><th>Status</th><th>Submitted</th><th>Updated</th></tr>
-{rows}
+%%ROWS%%
 </table></body></html>"""
 
 
@@ -209,7 +209,9 @@ def index():
         )
     if not rows:
         rows = '<tr><td colspan="7">No jobs yet.</td></tr>'
-    return PAGE.format(model_status=model_status(), repo=REPO, rows=rows)
+    return (PAGE.replace("%%MODEL_STATUS%%", model_status())
+                .replace("%%REPO%%", REPO)
+                .replace("%%ROWS%%", rows))
 
 
 @app.route("/healthz")
