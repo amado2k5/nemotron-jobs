@@ -32,6 +32,13 @@ HOST = os.environ.get("DASHBOARD_HOST", "0.0.0.0")
 
 app = Flask(__name__)
 _db_lock = threading.Lock()
+EVENTS_LOG = os.path.join(os.path.dirname(DB_PATH), "events.log")
+
+
+def log_event(msg):
+    with _db_lock:
+        with open(EVENTS_LOG, "a") as f:
+            f.write(f"{now()} [api] {msg}\n")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -89,6 +96,7 @@ def create_job():
         conn.commit()
         job_id = cur.lastrowid
     conn.close()
+    log_event(f"job #{job_id} submitted by {author}: {title!r} ({len(prompt)} chars)")
     return jsonify({"id": job_id, "status": "queued"}), 201
 
 

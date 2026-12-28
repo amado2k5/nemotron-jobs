@@ -32,6 +32,15 @@ MAX_PARALLEL_SMALL = int(os.environ.get("MAX_PARALLEL_SMALL", "3"))
 ALLOWED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 _db_lock = threading.Lock()
+EVENTS_LOG = os.path.join(os.path.dirname(DB_PATH), "events.log")
+
+
+def log_event(msg):
+    line = f"{datetime.now(timezone.utc).isoformat()} [worker] {msg}\n"
+    with _db_lock:
+        with open(EVENTS_LOG, "a") as f:
+            f.write(line)
+    print(line, end="", flush=True)
 
 TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
 if not TOKEN:
@@ -115,7 +124,7 @@ def create_gh_issue(title, body):
 
 def process_api_job(conn, job):
     job_id, title, author, prompt = job["id"], job["title"], job["author"], job["prompt"]
-    print(f"[api #{job_id}] '{title}' by {author}", flush=True)
+    log_event(f"api job #{job_id} '{title}' by {author} claimed")
     upsert_api_job(conn, job_id, "in-progress")
     try:
         result = ask_model(prompt) or "(empty response)"
@@ -128,10 +137,12 @@ def process_api_job(conn, job):
                 f"\n\n---\n\n{result}",
             )
         upsert_api_job(conn, job_id, "done", result=result, gh_issue=gh_issue)
-        print(f"[api #{job_id}] done{f' -> issue #{gh_issue}' if gh_issue else ''}", flush=True)
+        log_event(f"api job #{job_id} done ({len(result)} chars)"
+                  + (f", archived to issue #{gh_issue}" if gh_issue else ""))
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         upsert_api_job(conn, job_id, "failed", error=str(e))
+        log_event(f"api job #{job_id} FAILED: {e}")
 
 
 def set_labels(number, labels):
@@ -180,7 +191,7 @@ def process_issue(conn, issue):
     n = issue["number"]
     author = issue["user"]["login"]
     assoc = issue.get("author_association", "NONE")
-    print(f"[{n}] '{issue['title']}' by {author} ({assoc})", flush=True)
+    log_event(f"gh issue #{n} '{issue['title']}' by {author} ({assoc}) claimed")
 
     if assoc not in ALLOWED_ASSOCIATIONS:
         comment(n, f"Sorry @{author}, only repo collaborators can submit jobs here.")
@@ -201,12 +212,13 @@ def process_issue(conn, issue):
         comment(n, result[:65000] if result else "(empty response)")
         set_labels(n, ["done"])
         upsert_job(conn, issue, "done")
-        print(f"[{n}] done", flush=True)
+        log_event(f"gh issue #{n} done ({len(result or '')} chars)")
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         comment(n, f"Job failed: `{e}`")
         set_labels(n, ["failed"])
         upsert_job(conn, issue, "failed", str(e))
+        log_event(f"gh issue #{n} FAILED: {e}")
 
 
 def main():
