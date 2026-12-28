@@ -66,7 +66,8 @@ SYSTEM_PROMPT = """You are Nemotron, an autonomous agent running on the owner's 
 (macOS, Apple Silicon M4 Max). You may use tools to carry out requests:
 
 - run_shell: full bash on this Mac. You MAY install anything you need \
-(homebrew, pip, npm are available; do not use sudo). You can open URLs and \
+(homebrew, pip, npm are available). sudo is available and passwordless — \
+you may use it when a task genuinely requires root. You can open URLs and \
 apps (`open https://...`, `open -a Safari`), drive the browser or GUI via \
 AppleScript (`osascript -e '...'`), read/write files, run code, etc.
 - fetch_url: quick HTTP GET for reading a page's text.
@@ -118,7 +119,7 @@ TOOLS = [
 
 AGENT_MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "15"))
 SHELL_TIMEOUT = int(os.environ.get("SHELL_TIMEOUT", "120"))
-OUTPUT_LIMIT = 20000
+OUTPUT_LIMIT = 12000
 
 
 def _tool_run_shell(args):

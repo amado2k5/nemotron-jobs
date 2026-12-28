@@ -35,7 +35,7 @@ echo "$(date -u +%FT%TZ) output dir: $NEMOTRON_OUTPUT_DIR" >> "$LOG"
 if ! pgrep -f "llama-server -m" >/dev/null; then
   MODEL=$(ls "$MODEL_DIR"/UD-Q4_K_XL/*-00001-of-*.gguf | head -1)
   nohup llama-server -m "$MODEL" --mmproj "$MODEL_DIR/mmproj-BF16.gguf" \
-    -ngl 99 -c 98304 --parallel 3 --cont-batching \
+    -ngl 99 -c 98304 --parallel 3 --cont-batching --context-shift \
     --port 8080 --host 127.0.0.1 >> llama-server.log 2>&1 &
 fi
 

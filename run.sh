@@ -22,7 +22,7 @@ echo ">> output dir: $NEMOTRON_OUTPUT_DIR"
 
 echo ">> llama-server: $MODEL"
 llama-server -m "$MODEL" --mmproj "$MMPROJ" \
-  -ngl 99 -c 98304 --parallel 3 --cont-batching \
+  -ngl 99 -c 98304 --parallel 3 --cont-batching --context-shift \
   --port 8080 --host 127.0.0.1 \
   > llama-server.log 2>&1 &
 echo "   log: llama-server.log (first load from microSD is slow)"
