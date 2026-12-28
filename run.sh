@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Start the Nemotron job runner: llama-server + worker + dashboard.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+MODEL_DIR=/Volumes/exmicroSD/models/nemotron-3.5-super-vl
+MODEL=$(ls "$MODEL_DIR"/UD-Q4_K_XL/*-00001-of-*.gguf | head -1)
+MMPROJ="$MODEL_DIR/mmproj-BF16.gguf"
+export LLAMA_URL=http://127.0.0.1:8080
+export DASHBOARD_PORT=8787
+
+echo ">> llama-server: $MODEL"
+llama-server -m "$MODEL" --mmproj "$MMPROJ" \
+  -ngl 99 -c 32768 --port 8080 --host 127.0.0.1 \
+  > llama-server.log 2>&1 &
+echo "   log: llama-server.log (first load from microSD is slow)"
+
+echo ">> worker + dashboard on :$DASHBOARD_PORT"
+python3 worker.py    > worker.log 2>&1 &
+python3 dashboard.py > dashboard.log 2>&1 &
+
+sleep 1
+IP=$(ipconfig getifaddr en0 2>/dev/null || echo localhost)
+echo "Dashboard: http://$IP:$DASHBOARD_PORT"
+echo "Logs: tail -f llama-server.log worker.log dashboard.log"
+echo "Submit a job: open an issue labeled 'task' at https://github.com/amado2k5/nemotron-jobs"
+wait
