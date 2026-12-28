@@ -13,8 +13,10 @@ are processed. Anything else is labeled `rejected`.
 import os
 import sqlite3
 import sys
+import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import requests
@@ -24,7 +26,12 @@ LLAMA_URL = os.environ.get("LLAMA_URL", "http://127.0.0.1:8080")
 DB_PATH = os.environ.get("JOBS_DB", os.path.join(os.path.dirname(__file__), "jobs.db"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "20"))
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "8192"))
+# Requests longer than this run one at a time; shorter ones run in parallel.
+LARGE_REQUEST_CHARS = int(os.environ.get("LARGE_REQUEST_CHARS", "4000"))
+MAX_PARALLEL_SMALL = int(os.environ.get("MAX_PARALLEL_SMALL", "3"))
 ALLOWED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+_db_lock = threading.Lock()
 
 TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
 if not TOKEN:
@@ -47,7 +54,7 @@ SYSTEM_PROMPT = (
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS jobs (
             issue_number INTEGER PRIMARY KEY,
@@ -63,22 +70,23 @@ def db():
 
 
 def upsert_job(conn, issue, status, error=None):
-    conn.execute(
-        """INSERT INTO jobs (issue_number, title, author, status, created_at, updated_at, error)
-           VALUES (?,?,?,?,?,?,?)
-           ON CONFLICT(issue_number) DO UPDATE SET
-             status=excluded.status, updated_at=excluded.updated_at, error=excluded.error""",
-        (
-            issue["number"],
-            issue["title"],
-            issue["user"]["login"],
-            status,
-            issue["created_at"],
-            datetime.now(timezone.utc).isoformat(),
-            error,
-        ),
-    )
-    conn.commit()
+    with _db_lock:
+        conn.execute(
+            """INSERT INTO jobs (issue_number, title, author, status, created_at, updated_at, error)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(issue_number) DO UPDATE SET
+                 status=excluded.status, updated_at=excluded.updated_at, error=excluded.error""",
+            (
+                issue["number"],
+                issue["title"],
+                issue["user"]["login"],
+                status,
+                issue["created_at"],
+                datetime.now(timezone.utc).isoformat(),
+                error,
+            ),
+        )
+        conn.commit()
 
 
 def set_labels(number, labels):
@@ -173,7 +181,18 @@ def main():
             )
             r.raise_for_status()
             issues = [i for i in r.json() if "pull_request" not in i]
-            for issue in issues:
+
+            def is_large(i):
+                return len((i.get("body") or "") + i["title"]) > LARGE_REQUEST_CHARS
+
+            small = [i for i in issues if not is_large(i)]
+            large = [i for i in issues if is_large(i)]
+
+            # Small requests run in parallel; large ones run one at a time so
+            # a big generation doesn't starve everything else.
+            with ThreadPoolExecutor(max_workers=MAX_PARALLEL_SMALL) as pool:
+                list(pool.map(lambda i: process_issue(conn, i), small))
+            for issue in large:
                 process_issue(conn, issue)
         except Exception:
             traceback.print_exc()
