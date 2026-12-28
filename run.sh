@@ -9,6 +9,17 @@ MMPROJ="$MODEL_DIR/mmproj-BF16.gguf"
 export LLAMA_URL=http://127.0.0.1:8080
 export DASHBOARD_PORT=8787
 
+# Storage priority: microSD -> LaCie -> main disk. First with >15GB free wins.
+for d in /Volumes/exmicroSD /Volumes/LaCie /; do
+  avail=$(df -m "$d" | awk 'NR==2{print $4}')
+  if [ "${avail:-0}" -gt 15360 ]; then
+    export NEMOTRON_OUTPUT_DIR="$d/nemotron-outputs"
+    break
+  fi
+done
+mkdir -p "$NEMOTRON_OUTPUT_DIR"
+echo ">> output dir: $NEMOTRON_OUTPUT_DIR"
+
 echo ">> llama-server: $MODEL"
 llama-server -m "$MODEL" --mmproj "$MMPROJ" \
   -ngl 99 -c 98304 --parallel 3 --cont-batching \

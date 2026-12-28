@@ -20,7 +20,18 @@ while true; do
 done
 echo "$(date -u +%FT%TZ) download looks complete (${GB}MB), starting llama-server" >> "$LOG"
 
-# 2. start llama-server if not already running
+# 2. storage priority: microSD -> LaCie -> main disk. First with >15GB free.
+for d in /Volumes/exmicroSD /Volumes/LaCie /; do
+  avail=$(df -m "$d" | awk 'NR==2{print $4}')
+  if [ "${avail:-0}" -gt 15360 ]; then
+    export NEMOTRON_OUTPUT_DIR="$d/nemotron-outputs"
+    break
+  fi
+done
+mkdir -p "$NEMOTRON_OUTPUT_DIR"
+echo "$(date -u +%FT%TZ) output dir: $NEMOTRON_OUTPUT_DIR" >> "$LOG"
+
+# 3. start llama-server if not already running
 if ! pgrep -f "llama-server -m" >/dev/null; then
   MODEL=$(ls "$MODEL_DIR"/UD-Q4_K_XL/*-00001-of-*.gguf | head -1)
   nohup llama-server -m "$MODEL" --mmproj "$MODEL_DIR/mmproj-BF16.gguf" \

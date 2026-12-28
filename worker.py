@@ -31,6 +31,13 @@ LARGE_REQUEST_CHARS = int(os.environ.get("LARGE_REQUEST_CHARS", "4000"))
 MAX_PARALLEL_SMALL = int(os.environ.get("MAX_PARALLEL_SMALL", "3"))
 ALLOWED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
+# Where big artifacts/files get written. Set by run.sh/monitor.sh with
+# priority microSD -> LaCie -> main; falls back to the script dir.
+OUTPUT_DIR = os.environ.get(
+    "NEMOTRON_OUTPUT_DIR", os.path.join(os.path.dirname(__file__), "outputs")
+)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
 _db_lock = threading.Lock()
 EVENTS_LOG = os.path.join(os.path.dirname(DB_PATH), "events.log")
 
@@ -128,13 +135,16 @@ def process_api_job(conn, job):
     upsert_api_job(conn, job_id, "in-progress")
     try:
         result = ask_model(prompt) or "(empty response)"
+        out_path = os.path.join(OUTPUT_DIR, f"api-job-{job_id}.md")
+        with open(out_path, "w") as f:
+            f.write(result)
         gh_issue = None
         # Big final outputs are archived on GitHub; small ones stay in the DB.
         if len(result) > LARGE_REQUEST_CHARS:
             gh_issue = create_gh_issue(
                 f"[api #{job_id}] {title}",
-                f"**Requester:** {author}\n\n**Prompt:**\n> {prompt[:2000]}"
-                f"\n\n---\n\n{result}",
+                f"**Requester:** {author}\n**Full output file:** `{out_path}`"
+                f"\n\n**Prompt:**\n> {prompt[:2000]}\n\n---\n\n{result}",
             )
         upsert_api_job(conn, job_id, "done", result=result, gh_issue=gh_issue)
         log_event(f"api job #{job_id} done ({len(result)} chars)"
