@@ -55,16 +55,19 @@ SYSTEM_PROMPT = (
 
 def db():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute(
+    conn.executescript(
         """CREATE TABLE IF NOT EXISTS jobs (
             issue_number INTEGER PRIMARY KEY,
-            title TEXT,
-            author TEXT,
-            status TEXT,
-            created_at TEXT,
-            updated_at TEXT,
-            error TEXT
-        )"""
+            title TEXT, author TEXT, status TEXT,
+            created_at TEXT, updated_at TEXT, error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS api_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT, author TEXT, prompt TEXT,
+            status TEXT DEFAULT 'queued',
+            result TEXT, gh_issue INTEGER,
+            created_at TEXT, updated_at TEXT, error TEXT
+        );"""
     )
     return conn
 
@@ -87,6 +90,48 @@ def upsert_job(conn, issue, status, error=None):
             ),
         )
         conn.commit()
+
+
+def upsert_api_job(conn, job_id, status, result=None, gh_issue=None, error=None):
+    with _db_lock:
+        conn.execute(
+            """UPDATE api_jobs SET status=?, result=COALESCE(?,result),
+               gh_issue=COALESCE(?,gh_issue), updated_at=?, error=? WHERE id=?""",
+            (status, result, gh_issue, datetime.now(timezone.utc).isoformat(), error, job_id),
+        )
+        conn.commit()
+
+
+def create_gh_issue(title, body):
+    r = requests.post(
+        f"{API}/repos/{REPO}/issues",
+        headers=HEADERS,
+        json={"title": title, "body": body, "labels": ["done"]},
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()["number"]
+
+
+def process_api_job(conn, job):
+    job_id, title, author, prompt = job["id"], job["title"], job["author"], job["prompt"]
+    print(f"[api #{job_id}] '{title}' by {author}", flush=True)
+    upsert_api_job(conn, job_id, "in-progress")
+    try:
+        result = ask_model(prompt) or "(empty response)"
+        gh_issue = None
+        # Big final outputs are archived on GitHub; small ones stay in the DB.
+        if len(result) > LARGE_REQUEST_CHARS:
+            gh_issue = create_gh_issue(
+                f"[api #{job_id}] {title}",
+                f"**Requester:** {author}\n\n**Prompt:**\n> {prompt[:2000]}"
+                f"\n\n---\n\n{result}",
+            )
+        upsert_api_job(conn, job_id, "done", result=result, gh_issue=gh_issue)
+        print(f"[api #{job_id}] done{f' -> issue #{gh_issue}' if gh_issue else ''}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        upsert_api_job(conn, job_id, "failed", error=str(e))
 
 
 def set_labels(number, labels):
@@ -182,18 +227,38 @@ def main():
             r.raise_for_status()
             issues = [i for i in r.json() if "pull_request" not in i]
 
-            def is_large(i):
+            with _db_lock:
+                api_rows = conn.execute(
+                    "SELECT id,title,author,prompt FROM api_jobs WHERE status='queued'"
+                ).fetchall()
+            api_jobs = [
+                {"id": r[0], "title": r[1], "author": r[2], "prompt": r[3]}
+                for r in api_rows
+            ]
+
+            def gh_is_large(i):
                 return len((i.get("body") or "") + i["title"]) > LARGE_REQUEST_CHARS
 
-            small = [i for i in issues if not is_large(i)]
-            large = [i for i in issues if is_large(i)]
+            def api_is_large(j):
+                return len(j["prompt"]) > LARGE_REQUEST_CHARS
 
             # Small requests run in parallel; large ones run one at a time so
             # a big generation doesn't starve everything else.
+            small = [i for i in issues if not gh_is_large(i)] + \
+                    [j for j in api_jobs if not api_is_large(j)]
+            large = [i for i in issues if gh_is_large(i)] + \
+                    [j for j in api_jobs if api_is_large(j)]
+
+            def run(item):
+                if "prompt" in item:
+                    process_api_job(conn, item)
+                else:
+                    process_issue(conn, item)
+
             with ThreadPoolExecutor(max_workers=MAX_PARALLEL_SMALL) as pool:
-                list(pool.map(lambda i: process_issue(conn, i), small))
-            for issue in large:
-                process_issue(conn, issue)
+                list(pool.map(run, small))
+            for item in large:
+                run(item)
         except Exception:
             traceback.print_exc()
         time.sleep(POLL_SECONDS)

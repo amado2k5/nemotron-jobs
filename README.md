@@ -5,9 +5,20 @@ running on a MacBook Pro (M4 Max, 128GB unified memory).
 
 ## Submit a job
 
-Open an issue, apply the `task` label, and write your request in the issue
-body. The worker on the host machine picks it up within ~20 seconds, runs it
-through the model, and posts the result as a comment.
+Two ways in — the worker treats them the same:
+
+1. **REST API** (fast path, no GitHub needed) — `POST http://192.168.2.144:8787/api/jobs`
+   with `{"title","prompt","author"}`; poll `GET /api/jobs/<id>` for the result.
+   Only reachable on the host's LAN.
+2. **GitHub issue** (heavy path, permanent record) — open an issue, apply the
+   `task` label, write the request in the body. Results arrive as comments.
+
+Large REST results (>4k chars) are auto-archived to GitHub issues and linked
+from the API response (`gh_issue`).
+
+Status dashboard: **http://192.168.2.144:8787** (LAN only).
+
+Orchestrator prompt to give your AI: [ORCHESTRATOR-PROMPT.md](ORCHESTRATOR-PROMPT.md).
 
 | Label | Meaning |
 | --- | --- |
