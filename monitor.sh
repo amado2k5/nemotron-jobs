@@ -31,12 +31,15 @@ done
 mkdir -p "$NEMOTRON_OUTPUT_DIR"
 echo "$(date -u +%FT%TZ) output dir: $NEMOTRON_OUTPUT_DIR" >> "$LOG"
 
-# 3. start llama-server if not already running
+# 3. start llama-server if not already running (as the nemotron user)
+NENV="env HOME=/Users/nemotron PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin NEMOTRON_OUTPUT_DIR=$NEMOTRON_OUTPUT_DIR"
 if ! pgrep -f "llama-server -m" >/dev/null; then
   MODEL=$(ls "$MODEL_DIR"/UD-Q4_K_XL/*-00001-of-*.gguf | head -1)
-  nohup llama-server -m "$MODEL" --mmproj "$MODEL_DIR/mmproj-BF16.gguf" \
-    -ngl 99 -c 98304 --parallel 3 --cont-batching --context-shift \
-    --port 8080 --host 127.0.0.1 >> llama-server.log 2>&1 &
+  sudo -n -u nemotron $NENV llama-server -m "$MODEL" \
+    --mmproj "$MODEL_DIR/mmproj-BF16.gguf" \
+    -ngl 99 -c 131072 --parallel 3 --cont-batching --context-shift \
+    --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+    --port 8080 --host 127.0.0.1 >> llama-server.log 2>&1 </dev/null &
 fi
 
 # 3. wait for model ready (first mmap load from microSD is slow)
@@ -48,12 +51,15 @@ while true; do
   sleep 30
 done
 
-# 4. ongoing health loop: restart worker/dashboard if they die
+# 4. ongoing health loop: restart worker/dashboard/approver if they die
+GH_TOKEN=${GH_TOKEN:-$(gh auth token)}
 while true; do
-  pgrep -f "python3 worker.py" >/dev/null || \
-    (nohup python3 worker.py >> worker.log 2>&1 &)
-  pgrep -f "python3 dashboard.py" >/dev/null || \
-    (nohup python3 dashboard.py >> dashboard.log 2>&1 &)
+  pgrep -f "worker.py" >/dev/null || \
+    (sudo -n -u nemotron $NENV GH_TOKEN="$GH_TOKEN" ./venv/bin/python worker.py >> worker.log 2>&1 </dev/null &)
+  pgrep -f "dashboard.py" >/dev/null || \
+    (sudo -n -u nemotron $NENV ./venv/bin/python dashboard.py >> dashboard.log 2>&1 </dev/null &)
+  pgrep -f "approver.py" >/dev/null || \
+    (./venv/bin/python approver.py >> approver.log 2>&1 &)
   if ! curl -s -m 5 http://127.0.0.1:8080/health >/dev/null 2>&1; then
     echo "$(date -u +%FT%TZ) llama-server DOWN" >> "$LOG"
   fi

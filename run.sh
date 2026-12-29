@@ -24,7 +24,8 @@ NENV="env HOME=/Users/nemotron PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/s
 
 echo ">> llama-server (as nemotron)"
 sudo -n -u nemotron $NENV llama-server -m "$MODEL" --mmproj "$MMPROJ" \
-  -ngl 99 -c 98304 --parallel 3 --cont-batching --context-shift \
+  -ngl 99 -c 131072 --parallel 3 --cont-batching --context-shift \
+  --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
   --port 8080 --host 127.0.0.1 >> llama-server.log 2>&1 </dev/null &
 
 echo ">> worker + dashboard (as nemotron), approver (as $USER)"

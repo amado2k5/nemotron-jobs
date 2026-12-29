@@ -25,7 +25,7 @@ REPO = os.environ.get("NEMOTRON_REPO", "amado2k5/nemotron-jobs")
 LLAMA_URL = os.environ.get("LLAMA_URL", "http://127.0.0.1:8080")
 DB_PATH = os.environ.get("JOBS_DB", os.path.join(os.path.dirname(__file__), "jobs.db"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "20"))
-MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "8192"))
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "32768"))
 # Requests longer than this run one at a time; shorter ones run in parallel.
 LARGE_REQUEST_CHARS = int(os.environ.get("LARGE_REQUEST_CHARS", "4000"))
 MAX_PARALLEL_SMALL = int(os.environ.get("MAX_PARALLEL_SMALL", "3"))
@@ -153,8 +153,8 @@ TOOLS = [
     },
 ]
 
-AGENT_MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "15"))
-SHELL_TIMEOUT = int(os.environ.get("SHELL_TIMEOUT", "120"))
+AGENT_MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "25"))
+SHELL_TIMEOUT = int(os.environ.get("SHELL_TIMEOUT", "300"))
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "3600"))  # seconds
 REPO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "repo")
 OUTPUT_LIMIT = 12000
@@ -319,7 +319,8 @@ def agent_loop(prompt, deadline=None):
 
         calls = msg.get("tool_calls") or []
         if not calls:
-            return (msg.get("content") or "(empty response)", False)
+            return (msg.get("content") or msg.get("reasoning_content")
+                    or "(empty response)", False)
 
         for call in calls:
             name = call["function"]["name"]
