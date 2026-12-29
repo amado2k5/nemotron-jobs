@@ -521,7 +521,15 @@ def process_issue(conn, issue):
 
     set_labels(n, ["in-progress"])
     upsert_job(conn, issue, "in-progress")
-    comment(n, "Picked up by the local Nemotron worker. Processing…")
+    comment(
+        n,
+        "Picked up by the local Nemotron worker.\n\n"
+        "**Fair-use rules:** 3 inference slots shared by all callers — "
+        "3+ submitters get 1 slot each, 2 get 2+1, 1 gets all 3. Jobs run "
+        "up to **1 hour**; if yours hits the cap, partial work is pushed to "
+        "this repo under `outputs/` and you can resubmit to continue. "
+        "Labels track status: `in-progress` → `done` | `timeout` | `failed`.",
+    )
 
     prompt = issue["title"]
     if issue.get("body"):

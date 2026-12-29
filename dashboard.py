@@ -119,7 +119,20 @@ def create_job():
         job_id = cur.lastrowid
     conn.close()
     log_event(f"job #{job_id} submitted by {author}@{machine}({caller_ip}): {title!r}")
-    return jsonify({"id": job_id, "status": "queued"}), 201
+    return jsonify({
+        "id": job_id,
+        "status": "queued",
+        "info": (
+            "Job queued. Fair-use rules: 3 inference slots total. "
+            "3+ IPs with pending work -> 1 slot each; 2 IPs -> 2 slots + 1; "
+            "1 IP -> all 3 slots. Jobs run up to 1 hour; if a job hits the "
+            "cap, partial work is pushed to github.com/" + REPO + " under "
+            "outputs/ and you may resubmit to continue. Poll GET /api/jobs/"
+            f"{job_id} for status: queued -> in-progress -> done | timeout | "
+            "failed. Large results are archived to GitHub and linked via "
+            "gh_issue. Dashboard: http://192.168.2.144:8787"
+        ),
+    }), 201
 
 
 def _api_job_dict(row):
