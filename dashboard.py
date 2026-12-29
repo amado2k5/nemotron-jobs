@@ -20,6 +20,19 @@ import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+EST = ZoneInfo("America/New_York")
+
+
+def est(ts):
+    """UTC ISO string -> 'MM-DD HH:MM:SS EST'."""
+    if not ts:
+        return ""
+    try:
+        return datetime.fromisoformat(ts).astimezone(EST).strftime("%m-%d %H:%M:%S") + " EST"
+    except Exception:
+        return ts
 
 import requests
 from flask import Flask, jsonify, request
@@ -268,7 +281,8 @@ def job_trace(job_id):
             (job_id,),
         ).fetchall()
     conn.close()
-    return jsonify([{"id": r[0], "kind": r[1], "text": r[2], "ts": r[3]} for r in rows])
+    return jsonify([{"id": r[0], "kind": r[1], "text": r[2],
+                     "ts": r[3], "ts_est": est(r[3])} for r in rows])
 
 
 JOB_PAGE = """<!doctype html>
@@ -301,7 +315,7 @@ async function poll(){
     last=e.id;
     const d=document.createElement('div');
     d.className='e '+e.kind;
-    d.innerHTML=`<div class="k">${e.kind} &middot; ${e.ts.slice(11,19)}</div>`+
+    d.innerHTML=`<div class="k">${e.kind} &middot; ${e.ts_est||e.ts}</div>`+
       document.createTextNode(e.text).textContent.replace(/</g,'&lt;');
     feed.appendChild(d);
   }}
@@ -415,8 +429,8 @@ def index():
             f"<td>{j['title']}</td><td>{j['author']}</td>"
             f"<td>{j.get('machine') or '-'}</td><td>{j.get('caller_ip') or '-'}</td>"
             f'<td class="{j["status"]}">{j["status"]}</td>'
-            f"<td>{(j['created_at'] or '')[:19]}</td>"
-            f"<td>{(j['updated_at'] or '')[:19]}</td></tr>"
+            f"<td>{est(j['created_at'])}</td>"
+            f"<td>{est(j['updated_at'])}</td></tr>"
         )
     if not rows:
         rows = '<tr><td colspan="7">No jobs yet.</td></tr>'
