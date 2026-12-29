@@ -68,3 +68,12 @@ job's `media` list.
 - `GET /job/<id>` — live verbose trace page, 3 s refresh, EST times.
 - `GET /healthz`, `GET /api/requests` — health / pending access requests.
 - `POST /api/requests/<id>/approve|deny` — human escalation decisions.
+
+## Devin remote inbox
+
+- `POST /api/inbox` — `{"message","safeword","machine"}` → message for the
+  operator AI. Safe word required (`Halal2026`, env `DEVIN_SAFEWORD`) →
+  401 otherwise. Returns `{"id","status":"pending"}`.
+- `GET /api/inbox`, `GET /api/inbox/<id>` — read messages + replies.
+- `POST /api/inbox/<id>/reply` — Devin writes the reply back
+  (`status: answered`); sender polls `/api/inbox/<id>` for it.
