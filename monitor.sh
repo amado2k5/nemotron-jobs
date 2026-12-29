@@ -8,6 +8,13 @@ LOG=monitor.log
 
 echo "$(date -u +%FT%TZ) monitor started" >> "$LOG"
 
+# GPU wired-memory limit resets on reboot — re-apply (passwordless sudo).
+CUR=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 0)
+if [ "${CUR:-0}" -lt 114688 ]; then
+  sudo -n sysctl iogpu.wired_limit_mb=114688 >> "$LOG" 2>&1 \
+    && echo "$(date -u +%FT%TZ) raised iogpu.wired_limit_mb to 114688" >> "$LOG"
+fi
+
 # 1. wait for download
 while true; do
   GB=$(du -sm "$MODEL_DIR" 2>/dev/null | cut -f1)
