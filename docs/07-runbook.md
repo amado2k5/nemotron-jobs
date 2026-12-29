@@ -31,3 +31,11 @@
 - Screenshots need Screen Recording permission for the `nemotron` user;
   AppleScript only drives the `nemotron` GUI session.
 - Repo is public — keep private for finance-sensitive work.
+
+## Devin inbox alerts
+`inbox_alert.sh` runs every 15 s via LaunchAgent
+`com.nemotron.devin-inbox` (owner's GUI session): new pending
+`/api/inbox` messages trigger a notification + Glass sound. Watermark:
+`~/.devin-inbox-seen`; log: `~/.devin-inbox-alert.log`.
+Reload: `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.nemotron.devin-inbox.plist`
+then re-`bootstrap`.
