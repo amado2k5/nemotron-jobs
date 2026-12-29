@@ -461,7 +461,7 @@ def process_api_job(conn, job):
         if timed_out:
             note, _ = handle_timeout_output(
                 f"api-{job_id}", title, author, prompt, result, conn)
-            upsert_api_job(conn, job_id, "timeout", result=note)
+            upsert_api_job(conn, job_id, "timeout-completion", result=note)
             log_event(f"api job #{job_id} TIMED OUT at 1h, partial pushed")
             return
         out_path = os.path.join(OUTPUT_DIR, f"api-job-{job_id}.md")
@@ -542,8 +542,8 @@ def process_issue(conn, issue):
                 f"issue-{n}", issue["title"], author, prompt,
                 result or "(no output)", conn)
             comment(n, note)
-            set_labels(n, ["timeout"])
-            upsert_job(conn, issue, "timeout")
+            set_labels(n, ["timeout-completion"])
+            upsert_job(conn, issue, "timeout-completion")
             log_event(f"gh issue #{n} TIMED OUT at 1h")
             return
         comment(n, result[:65000] if result else "(empty response)")
