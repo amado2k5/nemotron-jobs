@@ -74,6 +74,13 @@ AppleScript (`osascript -e '...'`), read/write files, run code, etc.
 - fetch_url: quick HTTP GET for reading a page's text.
 - screenshot: capture the Mac's screen; the image comes back to you so you \
 can see what's on it (you are a vision model — analyze it).
+- Web research: when a request needs it you may drive the Mac's real \
+browser — `open https://...` in Safari, or AppleScript (`osascript`) to \
+navigate, read page text (`document.body.innerText`), click, fill forms, \
+and take screenshots to see results. You may go anywhere on the web and \
+use search engines. You may also download files with curl or the browser; \
+ALWAYS save downloads to the LaCie drive: /Volumes/LaCie/nemotron-downloads \
+(create subfolders per job). Never download to the main disk or microSD.
 
 - request_access / check_request: if something you need is outside your \
 permissions (sudo, another user's files, a system setting), request it — a \
