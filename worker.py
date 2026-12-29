@@ -484,15 +484,52 @@ def process_issue(conn, issue):
         log_event(f"gh issue #{n} FAILED: {e}")
 
 
+HOST_IPS = {"127.0.0.1", "::1", "localhost"}
+HOST_IPS.add(os.environ.get("HOST_LAN_IP", "192.168.2.144"))
+TOTAL_SLOTS = MAX_PARALLEL_SMALL
+
+
+def fair_allowance(ips):
+    """Slots per IP bucket given how many distinct IPs have pending work.
+
+    1 ip -> all slots; 2 -> first gets 2, second 1; 3+ -> 1 each.
+    `ips` is ordered by earliest pending job. Host bucket always gets >=1.
+    """
+    allowance = {}
+    if not ips:
+        return allowance
+    if len(ips) == 1:
+        allowance[ips[0]] = TOTAL_SLOTS
+    elif len(ips) == 2:
+        allowance[ips[0]] = 2
+        allowance[ips[1]] = 1
+    else:
+        for ip in ips:
+            allowance[ip] = 1
+    for ip in ips:
+        if ip in HOST_IPS:
+            allowance[ip] = max(allowance.get(ip, 0), 1)
+    return allowance
+
+
 def main():
     conn = db()
+    pool = ThreadPoolExecutor(max_workers=TOTAL_SLOTS)
+    running = {}  # future -> ip bucket
     print(f"Worker started. Repo={REPO} llama={LLAMA_URL}", flush=True)
     while True:
         try:
+            for fut in [f for f in running if f.done()]:
+                running.pop(fut)
+            free = TOTAL_SLOTS - len(running)
+
             if not model_ready():
-                print("model not ready yet, waiting…", flush=True)
                 time.sleep(POLL_SECONDS)
                 continue
+            if free <= 0:
+                time.sleep(3)
+                continue
+
             r = requests.get(
                 f"{API}/repos/{REPO}/issues",
                 headers=HEADERS,
@@ -504,36 +541,52 @@ def main():
 
             with _db_lock:
                 api_rows = conn.execute(
-                    "SELECT id,title,author,prompt FROM api_jobs WHERE status='queued'"
+                    "SELECT id,title,author,prompt,caller_ip FROM api_jobs"
+                    " WHERE status='queued' ORDER BY id"
                 ).fetchall()
-            api_jobs = [
-                {"id": r[0], "title": r[1], "author": r[2], "prompt": r[3]}
-                for r in api_rows
-            ]
 
-            def gh_is_large(i):
-                return len((i.get("body") or "") + i["title"]) > LARGE_REQUEST_CHARS
+            # unified pending queue, FIFO, tagged with an ip bucket
+            pending = []
+            for i in issues:
+                pending.append({"ip": "github", "kind": "gh", "item": i})
+            for row in api_rows:
+                pending.append({
+                    "ip": row[4] or "unknown", "kind": "api",
+                    "item": {"id": row[0], "title": row[1],
+                             "author": row[2], "prompt": row[3]},
+                })
+            pending.sort(key=lambda p: p["item"].get("id") or p["item"]["number"])
 
-            def api_is_large(j):
-                return len(j["prompt"]) > LARGE_REQUEST_CHARS
+            # distinct ip buckets by earliest pending job (host excluded from cap)
+            seen = []
+            for p in pending:
+                if p["ip"] not in seen:
+                    seen.append(p["ip"])
+            non_host = [i for i in seen if i not in HOST_IPS][:3]
+            ordered = [i for i in seen if i in HOST_IPS] + non_host + \
+                      [i for i in seen if i not in HOST_IPS and i not in non_host]
+            allowance = fair_allowance(ordered)
 
-            # Small requests run in parallel; large ones run one at a time so
-            # a big generation doesn't starve everything else.
-            small = [i for i in issues if not gh_is_large(i)] + \
-                    [j for j in api_jobs if not api_is_large(j)]
-            large = [i for i in issues if gh_is_large(i)] + \
-                    [j for j in api_jobs if api_is_large(j)]
+            running_by_ip = {}
+            for ip in running.values():
+                running_by_ip[ip] = running_by_ip.get(ip, 0) + 1
 
-            def run(item):
-                if "prompt" in item:
-                    process_api_job(conn, item)
+            def run(p):
+                if p["kind"] == "api":
+                    process_api_job(conn, p["item"])
                 else:
-                    process_issue(conn, item)
+                    process_issue(conn, p["item"])
 
-            with ThreadPoolExecutor(max_workers=MAX_PARALLEL_SMALL) as pool:
-                list(pool.map(run, small))
-            for item in large:
-                run(item)
+            for p in pending:
+                if free <= 0:
+                    break
+                ip = p["ip"]
+                used = running_by_ip.get(ip, 0)
+                if used < allowance.get(ip, 0):
+                    fut = pool.submit(run, p)
+                    running[fut] = ip
+                    running_by_ip[ip] = used + 1
+                    free -= 1
         except Exception:
             traceback.print_exc()
         time.sleep(POLL_SECONDS)
