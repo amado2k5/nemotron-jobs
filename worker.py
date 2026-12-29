@@ -10,6 +10,7 @@ Issue lifecycle:  task -> in-progress -> done | failed | rejected
 Authorization: only issues opened by the repo owner, members or collaborators
 are processed. Anything else is labeled `rejected`.
 """
+import json
 import os
 import sqlite3
 import sys
@@ -153,6 +154,55 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_frames",
+            "description": (
+                "Extract frames from a video file into a single tiled image "
+                "you can see. Use for any video attached to the job."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "video file path"},
+                    "frames": {"type": "integer",
+                               "description": "number of frames to sample (default 6)"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "transcribe_audio",
+            "description": (
+                "Transcribe an audio file (or video's audio track) to text. "
+                "Returns the transcript for you to reason over."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_document",
+            "description": (
+                "Extract text from a document file: PDF, Word (doc/docx), "
+                "text, HTML, code, and most other text-like files."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
 ]
 
 AGENT_MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "25"))
@@ -259,12 +309,125 @@ def _tool_check_request(args):
     return {"status": row[0], "output": row[1]}
 
 
+def _tool_extract_frames(args):
+    import base64
+    import subprocess
+    import tempfile
+
+    path = args["path"]
+    n = max(1, min(int(args.get("frames") or 6), 16))
+    log_event(f"  tool extract_frames: {path} ({n} frames)")
+    out = os.path.join(tempfile.gettempdir(), f"nemotron-frames-{os.getpid()}.jpg")
+    try:
+        # Sample n frames evenly and tile them into one grid image.
+        p = subprocess.run(
+            ["ffmpeg", "-y", "-i", path,
+             "-vf", f"fps={n}/9999,scale=640:-1,tile={n}x1",
+             "-frames:v", "1", out],
+            capture_output=True, text=True, timeout=120,
+        )
+        if not os.path.exists(out):
+            # fallback: fps filter for very short clips
+            p = subprocess.run(
+                ["ffmpeg", "-y", "-i", path,
+                 "-vf", "scale=640:-1,tile=1x1", "-frames:v", str(n), out],
+                capture_output=True, text=True, timeout=120,
+            )
+        with open(out, "rb") as f:
+            return {"image_b64": base64.b64encode(f.read()).decode()}
+    except FileNotFoundError:
+        return {"error": "ffmpeg not installed. Install it with "
+                "`brew install ffmpeg` via run_shell, then retry."}
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}
+
+
+def _tool_transcribe_audio(args):
+    import subprocess
+    import tempfile
+
+    path = args["path"]
+    log_event(f"  tool transcribe_audio: {path}")
+    out_dir = tempfile.mkdtemp(prefix="nemotron-whisper-")
+    for cmd in (
+        ["whisper", path, "--model", "base", "--output_dir", out_dir,
+         "--output_format", "txt"],
+        ["mlx_whisper", path, "--model",
+         "mlx-community/whisper-base-mlx", "--output-dir", out_dir],
+        ["whisper-cpp", "-m",
+         os.path.expanduser("~/.cache/whisper/ggml-base.bin"), path],
+    ):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+            for f in sorted(os.listdir(out_dir)):
+                if f.endswith(".txt"):
+                    txt = open(os.path.join(out_dir, f)).read().strip()
+                    if txt:
+                        return txt[:OUTPUT_LIMIT] or "(empty transcript)"
+            if p.stdout.strip():
+                return p.stdout.strip()[:OUTPUT_LIMIT]
+        except FileNotFoundError:
+            continue
+        except Exception as e:  # noqa: BLE001
+            return {"error": str(e)}
+    return {"error": "No speech-to-text tool installed. Install one via "
+            "run_shell (e.g. `pipx install mlx-whisper` or "
+            "`brew install whisper-cpp`), then retry transcribe_audio."}
+
+
+def _tool_read_document(args):
+    import subprocess
+
+    path = args["path"]
+    log_event(f"  tool read_document: {path}")
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext in (".pdf",):
+            for cmd in (["pdftotext", path, "-"],
+                        ["mdls", "-name", "kMDItemTextContent", "-raw", path]):
+                try:
+                    p = subprocess.run(cmd, capture_output=True, text=True,
+                                       timeout=120)
+                    if p.stdout.strip():
+                        return p.stdout[:OUTPUT_LIMIT]
+                except FileNotFoundError:
+                    continue
+            # macOS textutil can't read pdf; try strings as last resort
+            p = subprocess.run(["strings", path], capture_output=True,
+                               text=True, timeout=60)
+            return (p.stdout[:OUTPUT_LIMIT] or "(could not extract text — "
+                    "install poppler: brew install poppler, then retry)")
+        if ext in (".doc", ".docx", ".rtf", ".rtfd", ".odt", ".html", ".htm"):
+            p = subprocess.run(
+                ["textutil", "-convert", "txt", "-stdout", path],
+                capture_output=True, text=True, timeout=120)
+            if p.stdout.strip():
+                return p.stdout[:OUTPUT_LIMIT]
+            return f"(textutil produced no text: {p.stderr[:500]})"
+        # text-like: read directly
+        with open(path, "rb") as f:
+            raw = f.read(200000)
+        try:
+            return raw.decode("utf-8")[:OUTPUT_LIMIT]
+        except UnicodeDecodeError:
+            p = subprocess.run(["strings", path], capture_output=True,
+                               text=True, timeout=60)
+            return p.stdout[:OUTPUT_LIMIT] or "(binary file — no readable text)"
+    except FileNotFoundError as e:
+        return {"error": f"tool missing: {e.filename} — install it via run_shell"}
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}
+
+
 TOOL_IMPLS = {
     "run_shell": _tool_run_shell,
     "fetch_url": _tool_fetch_url,
     "screenshot": _tool_screenshot,
     "request_access": _tool_request_access,
     "check_request": _tool_check_request,
+    "extract_frames": _tool_extract_frames,
+    "transcribe_audio": _tool_transcribe_audio,
+    "read_document": _tool_read_document,
 }
 
 
@@ -298,38 +461,140 @@ def sanitize_prompt(text):
                   flags=re.IGNORECASE).strip()
 
 
-def agent_loop(prompt, deadline=None, trace=lambda k, t: None):
+def agent_loop(prompt, deadline=None, trace=lambda k, t: None, control=None,
+               media=None):
     """Run the model with tools until a final answer or the deadline.
 
     trace(kind, text) is called on every step/tool I/O for live viewing.
+    control is a shared dict with keys "cancelled" and "resp"; when a
+    watcher sets control["cancelled"] the in-flight request is aborted
+    (closing the socket cancels the server-side generation) and the loop
+    returns early.
+    media is a list of {"path","mime","filename"} dicts attached by the
+    caller: images are injected directly; other files are listed with
+    their paths and matching tools.
     Returns (text, timed_out)."""
+    user_parts = [{"type": "text", "text": sanitize_prompt(prompt)}]
+    other_files = []
+    if media:
+        import base64 as _b64
+        for m in media:
+            path, mime = m.get("path"), m.get("mime") or ""
+            if mime.startswith("image/"):
+                try:
+                    with open(path, "rb") as f:
+                        b64 = _b64.b64encode(f.read()).decode()
+                    user_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    })
+                    trace("media", f"image attached and shown to model: "
+                          f"{m.get('filename')} ({mime})")
+                except Exception as e:  # noqa: BLE001
+                    trace("media", f"could not read {path}: {e}")
+            else:
+                other_files.append(m)
+        if other_files:
+            lines = "\n".join(
+                f"- {m.get('filename')} ({m.get('mime')}) at {m.get('path')}"
+                for m in other_files)
+            user_parts[0]["text"] += (
+                "\n\nAttached files (use your tools on these paths — "
+                "extract_frames for video, transcribe_audio for audio, "
+                "read_document for pdf/word/text files):\n" + lines)
+            trace("media", "files attached for tool processing:\n" + lines)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": sanitize_prompt(prompt)},
+        {"role": "user",
+         "content": user_parts if len(user_parts) > 1
+         else user_parts[0]["text"]},
     ]
     trace("prompt", prompt)
     for step in range(AGENT_MAX_STEPS):
+        if control and control.get("cancelled"):
+            trace("cancelled", "job cancelled by caller")
+            return ("(cancelled by caller)", False)
         if deadline and time.time() > deadline:
             log_event(f"  job hit {JOB_TIMEOUT}s cap at step {step}")
             trace("timeout", f"job reached the {JOB_TIMEOUT}s cap at step {step}")
             return ("(cut off: job reached the 1-hour limit)", True)
         trace("step", f"--- model call, step {step + 1} ---")
-        r = requests.post(
-            f"{LLAMA_URL}/v1/chat/completions",
-            json={
-                "messages": messages,
-                "tools": TOOLS,
-                "tool_choice": "auto",
-                "chat_template_kwargs": {"enable_thinking": True},
-                "temperature": 1.0,
-                "top_p": 0.95,
-                "max_tokens": MAX_TOKENS,
-                "stream": False,
-            },
-            timeout=3600,
-        )
-        r.raise_for_status()
-        msg = r.json()["choices"][0]["message"]
+        r = None
+        try:
+            # SSE streaming so (a) a cancellation watcher can close the
+            # socket mid-flight to abort the generation, and (b) thinking /
+            # content deltas are traced live instead of a silent wait.
+            r = requests.post(
+                f"{LLAMA_URL}/v1/chat/completions",
+                json={
+                    "messages": messages,
+                    "tools": TOOLS,
+                    "tool_choice": "auto",
+                    "chat_template_kwargs": {"enable_thinking": True},
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "max_tokens": MAX_TOKENS,
+                    "stream": True,
+                },
+                timeout=3600,
+                stream=True,
+            )
+            if control is not None:
+                control["resp"] = r
+            r.raise_for_status()
+
+            acc = {"reasoning": "", "content": "", "tool_calls": {}}
+            last_flush = time.time()
+            for line in r.iter_lines(decode_unicode=True):
+                if control and control.get("cancelled"):
+                    break
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except Exception:
+                    continue
+                delta = chunk["choices"][0].get("delta") or {}
+                if delta.get("reasoning_content"):
+                    acc["reasoning"] += delta["reasoning_content"]
+                if delta.get("content"):
+                    acc["content"] += delta["content"]
+                for tc in delta.get("tool_calls") or []:
+                    slot = acc["tool_calls"].setdefault(
+                        tc.get("index", 0),
+                        {"id": "", "type": "function",
+                         "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] += tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+                # Live-progress trace: flush the tail of whatever is
+                # streaming every few seconds so the job page shows
+                # continuous verbose output during long generations.
+                if time.time() - last_flush > 8:
+                    tail_src = acc["reasoning"] or acc["content"]
+                    if tail_src:
+                        trace("thinking_live",
+                              tail_src[-1500:] + " …")
+                    last_flush = time.time()
+
+            msg = {"role": "assistant", "content": acc["content"]}
+            if acc["reasoning"]:
+                msg["reasoning_content"] = acc["reasoning"]
+            if acc["tool_calls"]:
+                msg["tool_calls"] = [acc["tool_calls"][i]
+                                     for i in sorted(acc["tool_calls"])]
+        finally:
+            if control is not None:
+                control["resp"] = None
+            if r is not None:
+                r.close()
         messages.append(msg)
 
         if msg.get("reasoning_content"):
@@ -433,6 +698,11 @@ def db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             job_id INTEGER, kind TEXT, text TEXT, ts TEXT
         );
+        CREATE TABLE IF NOT EXISTS media (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT, mime TEXT, path TEXT,
+            size INTEGER, created_at TEXT
+        );
         CREATE INDEX IF NOT EXISTS idx_trace_job ON job_trace(job_id, id);"""
     )
     return conn
@@ -495,13 +765,66 @@ def create_gh_issue(title, body):
     return r.json()["number"]
 
 
-def process_api_job(conn, job):
+def process_api_job(conn, job, control=None):
     job_id, title, author, prompt = job["id"], job["title"], job["author"], job["prompt"]
     log_event(f"api job #{job_id} '{title}' by {author} claimed")
     upsert_api_job(conn, job_id, "in-progress")
     tracer = make_tracer(conn, job_id)
+    if control is None:
+        control = {"cancelled": False, "resp": None, "done": False}
+    # Watcher: if the job's status is changed externally (cancel/stuck/failed),
+    # flag it and abort any in-flight model request so the llama-server slot
+    # is freed immediately instead of generating for a dead job. The main
+    # loop's health pass does the same thing as a backstop.
+    control.setdefault("cancelled", False)
+    control.setdefault("resp", None)
+    control.setdefault("done", False)
+
+    def _watch_cancel():
+        while not control["done"]:
+            try:
+                with _db_lock:
+                    st = conn.execute(
+                        "SELECT status FROM api_jobs WHERE id=?", (job_id,)
+                    ).fetchone()
+                if st and st[0] in ("cancelled", "stuck", "failed",
+                                    "timeout-completion"):
+                    control["cancelled"] = True
+                    resp = control["resp"]
+                    if resp is not None:
+                        try:
+                            resp.raw.close()
+                        except Exception:
+                            pass
+                        resp.close()
+                    return
+            except Exception:
+                pass
+            time.sleep(3)
+
+    watcher = threading.Thread(target=_watch_cancel, daemon=True)
+    watcher.start()
     try:
-        result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT, tracer)
+        # Resolve attached media ids -> [{path,mime,filename}]
+        media = []
+        for mid in job.get("media") or []:
+            try:
+                with _db_lock:
+                    row = conn.execute(
+                        "SELECT filename,mime,path FROM media WHERE id=?",
+                        (int(mid),)).fetchone()
+                if row and row[2] and os.path.exists(row[2]):
+                    media.append({"filename": row[0], "mime": row[1],
+                                  "path": row[2]})
+                    tracer("media",
+                           f"received: {row[0]} ({row[1]}) at {row[2]}")
+                else:
+                    tracer("media", f"media id {mid} not found")
+            except Exception as e:  # noqa: BLE001
+                tracer("media", f"media id {mid} lookup failed: {e}")
+        result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT,
+                                      tracer, control, media)
+        control["done"] = True
         result = result or "(empty response)"
         # Caller may have cancelled while we were generating.
         with _db_lock:
@@ -545,6 +868,10 @@ def process_api_job(conn, job):
         log_event(f"api job #{job_id} done ({len(result)} chars)"
                   + (f", archived to issue #{gh_issue}" if gh_issue else ""))
     except Exception as e:  # noqa: BLE001
+        control["done"] = True
+        if control["cancelled"]:
+            log_event(f"api job #{job_id} aborted (cancelled mid-run)")
+            return
         traceback.print_exc()
         upsert_api_job(conn, job_id, "failed", error=str(e))
         log_event(f"api job #{job_id} FAILED: {e}")
@@ -701,12 +1028,56 @@ def main():
         )
         conn.commit()
     pool = ThreadPoolExecutor(max_workers=TOTAL_SLOTS)
-    running = {}  # future -> ip bucket
+    running = {}  # future -> {"ip", "kind", "id", "control"}
     print(f"Worker started. Repo={REPO} llama={LLAMA_URL}", flush=True)
     while True:
         try:
             for fut in [f for f in running if f.done()]:
                 running.pop(fut)
+            # Health pass: kill zombie threads. If a job's status was changed
+            # externally (cancelled / stuck / failed / timed out) but its
+            # worker thread is still alive, flag it and abort the in-flight
+            # model request — closing the socket cancels the generation on
+            # llama-server and frees both the worker slot and the GPU slot.
+            for fut, info in list(running.items()):
+                if info["kind"] != "api" or info["control"] is None:
+                    continue
+                try:
+                    with _db_lock:
+                        st = conn.execute(
+                            "SELECT status FROM api_jobs WHERE id=?",
+                            (info["id"],),
+                        ).fetchone()
+                    if st and st[0] in ("cancelled", "stuck", "failed",
+                                        "timeout-completion") \
+                            and not info["control"].get("cancelled"):
+                        info["control"]["cancelled"] = True
+                        resp = info["control"].get("resp")
+                        if resp is not None:
+                            try:
+                                resp.raw.close()
+                            except Exception:
+                                pass
+                            resp.close()
+                        log_event(
+                            f"health: killing zombie thread for job "
+                            f"#{info['id']} (status {st[0]})"
+                        )
+                        info["killed_at"] = time.time()
+                    # A thread that refused to die (e.g. wedged in a tool
+                    # call, not a model request) is given up after 2 min:
+                    # drop it from the running set so it no longer occupies
+                    # a scheduling slot.
+                    if (info["control"].get("cancelled")
+                            and time.time() - info.get("killed_at", 0) > 120
+                            and not fut.done()):
+                        log_event(
+                            f"health: zombie thread for job #{info['id']} "
+                            "unresponsive for 2min, releasing its slot"
+                        )
+                        running.pop(fut)
+                except Exception:
+                    pass
             free = TOTAL_SLOTS - len(running)
 
             if not model_ready():
@@ -729,8 +1100,8 @@ def main():
 
             with _db_lock:
                 api_rows = conn.execute(
-                    "SELECT id,title,author,prompt,caller_ip FROM api_jobs"
-                    " WHERE status='queued' ORDER BY id"
+                    "SELECT id,title,author,prompt,caller_ip,media_ids"
+                    " FROM api_jobs WHERE status='queued' ORDER BY id"
                 ).fetchall()
 
             # unified pending queue, FIFO, tagged with an ip bucket
@@ -738,10 +1109,15 @@ def main():
             for i in issues:
                 pending.append({"ip": "github", "kind": "gh", "item": i})
             for row in api_rows:
+                try:
+                    media = json.loads(row[5] or "[]")
+                except Exception:
+                    media = []
                 pending.append({
                     "ip": row[4] or "unknown", "kind": "api",
                     "item": {"id": row[0], "title": row[1],
-                             "author": row[2], "prompt": row[3]},
+                             "author": row[2], "prompt": row[3],
+                             "media": media},
                 })
             pending.sort(key=lambda p: p["item"].get("id") or p["item"]["number"])
 
@@ -756,12 +1132,12 @@ def main():
             allowance = fair_allowance(ordered)
 
             running_by_ip = {}
-            for ip in running.values():
-                running_by_ip[ip] = running_by_ip.get(ip, 0) + 1
+            for info in running.values():
+                running_by_ip[info["ip"]] = running_by_ip.get(info["ip"], 0) + 1
 
-            def run(p):
+            def run(p, control):
                 if p["kind"] == "api":
-                    process_api_job(conn, p["item"])
+                    process_api_job(conn, p["item"], control)
                 else:
                     process_issue(conn, p["item"])
 
@@ -773,8 +1149,13 @@ def main():
                 # Hard rule: never more than one running job per IP, so the
                 # other machines always find a free slot.
                 if used < min(allowance.get(ip, 0), 1):
-                    fut = pool.submit(run, p)
-                    running[fut] = ip
+                    control = ({"cancelled": False, "resp": None, "done": False}
+                               if p["kind"] == "api" else None)
+                    fut = pool.submit(run, p, control)
+                    running[fut] = {"ip": ip, "kind": p["kind"],
+                                    "id": p["item"]["id"]
+                                    if p["kind"] == "api" else None,
+                                    "control": control}
                     running_by_ip[ip] = used + 1
                     free -= 1
         except Exception:

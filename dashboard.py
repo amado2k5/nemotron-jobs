@@ -16,6 +16,8 @@ REST API (orchestrators can skip GitHub entirely):
 GitHub remains the system of record for big submissions and final outputs:
 the worker archives large results as GitHub issues automatically.
 """
+import base64
+import json
 import os
 import sqlite3
 import threading
@@ -46,6 +48,10 @@ HOST = os.environ.get("DASHBOARD_HOST", "0.0.0.0")
 app = Flask(__name__)
 _db_lock = threading.Lock()
 EVENTS_LOG = os.path.join(os.path.dirname(DB_PATH), "events.log")
+MEDIA_DIR = os.environ.get(
+    "NEMOTRON_MEDIA_DIR",
+    "/Volumes/exmicroSD/nemotron-outputs/media")
+os.makedirs(MEDIA_DIR, exist_ok=True)
 
 
 def log_event(msg):
@@ -76,6 +82,11 @@ CREATE TABLE IF NOT EXISTS job_trace (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id INTEGER, kind TEXT, text TEXT, ts TEXT
 );
+CREATE TABLE IF NOT EXISTS media (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename TEXT, mime TEXT, path TEXT,
+    size INTEGER, created_at TEXT
+);
 """
 
 
@@ -102,7 +113,7 @@ def model_status():
 # ----------------------------- REST API ---------------------------------
 
 def _ensure_cols(conn):
-    for col in ("machine", "caller_ip"):
+    for col in ("machine", "caller_ip", "media_ids"):
         try:
             conn.execute(f"ALTER TABLE api_jobs ADD COLUMN {col} TEXT")
         except sqlite3.OperationalError:
@@ -124,8 +135,18 @@ def create_job():
         return jsonify({"error": "ip is required"}), 400
     title = (data.get("title") or prompt[:80]).strip()
     author = (data.get("author") or "api").strip()
+    media_ids = data.get("media") or []
+    if not isinstance(media_ids, list):
+        return jsonify({"error": "media must be a list of media ids"}), 400
     conn = db()
     _ensure_cols(conn)
+    for mid in media_ids:
+        row = conn.execute(
+            "SELECT id FROM media WHERE id=?", (int(mid),)).fetchone()
+        if not row:
+            conn.close()
+            return jsonify({"error": f"unknown media id {mid} — "
+                            "upload first via POST /api/media"}), 400
     with _db_lock:
         active = conn.execute(
             "SELECT id,status FROM api_jobs WHERE caller_ip=?"
@@ -142,9 +163,11 @@ def create_job():
         }), 429
     with _db_lock:
         cur = conn.execute(
-            "INSERT INTO api_jobs (title,author,prompt,machine,caller_ip,status,"
-            "created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)",
-            (title, author, prompt, machine, caller_ip, now(), now()),
+            "INSERT INTO api_jobs (title,author,prompt,machine,caller_ip,"
+            "media_ids,status,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,'queued',?,?)",
+            (title, author, prompt, machine, caller_ip,
+             json.dumps(media_ids), now(), now()),
         )
         conn.commit()
         job_id = cur.lastrowid
@@ -167,9 +190,88 @@ def create_job():
             "failed | stuck. Watch it work live (verbose trace: thinking, "
             f"tool calls, output): http://192.168.2.144:8787/job/{job_id} . "
             "Large results are archived to GitHub under outputs/job-<id>/. "
+            f"Ask Nemotron about this job any time: POST /api/jobs/{job_id}/ask "
+            '{"question": "..."} — the model answers with its live status. '
+            "Attach files: POST /api/media (multipart 'file' or "
+            '{"b64","filename","mime"}) returns a media id; resubmit with '
+            '"media": [id]. Images are shown to the model directly; video '
+            "via sampled frames; audio transcribed; pdf/word/text extracted. "
             "Dashboard: http://192.168.2.144:8787"
         ),
     }), 201
+
+
+# ----------------------------- media ------------------------------------
+
+@app.post("/api/media")
+def upload_media():
+    """Upload a file for Nemotron jobs.
+
+    Accepts either multipart form data (field 'file') or JSON
+    {"b64": ..., "filename": ..., "mime": ...}.
+    Returns {"id", "url", "mime", "size"} — pass the id(s) in a job's
+    "media" list."""
+    filename, mime, blob = None, None, None
+    if request.files:
+        f = request.files.get("file")
+        if f is None:
+            return jsonify({"error": "multipart field 'file' missing"}), 400
+        filename = f.filename or "upload.bin"
+        mime = f.mimetype or "application/octet-stream"
+        blob = f.read()
+    else:
+        data = request.get_json(force=True, silent=True) or {}
+        filename = data.get("filename") or "upload.bin"
+        mime = data.get("mime") or "application/octet-stream"
+        try:
+            blob = base64.b64decode(data.get("b64") or "")
+        except Exception:
+            return jsonify({"error": "invalid base64 in 'b64'"}), 400
+    if not blob:
+        return jsonify({"error": "empty upload"}), 400
+    safe = os.path.basename(filename).replace("/", "_") or "upload.bin"
+    conn = db()
+    with _db_lock:
+        cur = conn.execute(
+            "INSERT INTO media (filename,mime,path,size,created_at) "
+            "VALUES (?,?,?,?,?)",
+            (safe, mime, "", len(blob), now()),
+        )
+        conn.commit()
+        mid = cur.lastrowid
+    path = os.path.join(MEDIA_DIR, f"{mid}-{safe}")
+    with open(path, "wb") as out:
+        out.write(blob)
+    with _db_lock:
+        conn.execute("UPDATE media SET path=? WHERE id=?", (path, mid))
+        conn.commit()
+    conn.close()
+    kind = ("image" if mime.startswith("image/") else
+            "video" if mime.startswith("video/") else
+            "audio" if mime.startswith("audio/") else "file")
+    log_event(f"media #{mid} uploaded: {safe} ({mime}, {len(blob)} bytes)")
+    return jsonify({
+        "id": mid,
+        "url": f"http://192.168.2.144:8787/media/{mid}",
+        "mime": mime, "size": len(blob), "kind": kind,
+        "info": "Attach to a job with \"media\": [%d] in POST /api/jobs. "
+                "Images are shown to Nemotron directly; video is processed "
+                "as sampled frames; audio is transcribed then reasoned over."
+                % mid,
+    }), 201
+
+
+@app.get("/media/<int:mid>")
+def get_media(mid):
+    conn = db()
+    row = conn.execute(
+        "SELECT filename,mime,path FROM media WHERE id=?", (mid,)).fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"error": "not found"}), 404
+    from flask import send_file
+    return send_file(row[2], mimetype=row[1],
+                     download_name=row[0])
 
 
 @app.post("/api/jobs/<int:job_id>/cancel")
@@ -244,14 +346,31 @@ def get_job(job_id):
     with _db_lock:
         row = conn.execute(
             "SELECT id,title,author,status,result,gh_issue,machine,caller_ip,"
-            "created_at,updated_at,error FROM api_jobs WHERE id=?", (job_id,),
+            "created_at,updated_at,error,media_ids FROM api_jobs WHERE id=?",
+            (job_id,),
         ).fetchone()
-    conn.close()
     if not row:
+        conn.close()
         return jsonify({"error": "not found"}), 404
     j = dict(zip(
         ("id", "title", "author", "status", "result", "gh_issue",
-         "machine", "caller_ip", "created_at", "updated_at", "error"), row))
+         "machine", "caller_ip", "created_at", "updated_at", "error",
+         "media_ids"), row))
+    media = []
+    try:
+        ids = json.loads(j.pop("media_ids") or "[]")
+    except Exception:
+        ids = []
+    for mid in ids:
+        m = conn.execute(
+            "SELECT id,filename,mime,size FROM media WHERE id=?",
+            (int(mid),)).fetchone()
+        if m:
+            media.append({"id": m[0], "filename": m[1], "mime": m[2],
+                          "size": m[3],
+                          "url": f"http://192.168.2.144:8787/media/{m[0]}"})
+    conn.close()
+    j["media"] = media
     if j["gh_issue"]:
         j["github_url"] = f"https://github.com/{REPO}/issues/{j['gh_issue']}"
     return jsonify(j)
@@ -270,6 +389,71 @@ def get_result(job_id):
     if row[0] != "done":
         return jsonify({"status": row[0], "result": None})
     return jsonify({"status": "done", "result": row[1]})
+
+
+@app.post("/api/jobs/<int:job_id>/ask")
+def ask_job(job_id):
+    """Ask Nemotron about this job's status; returns its answer inline."""
+    data = request.get_json(force=True, silent=True) or {}
+    question = (data.get("question") or "").strip()
+    if not question:
+        return jsonify({"error": "question is required"}), 400
+    conn = db()
+    _ensure_cols(conn)
+    with _db_lock:
+        job = conn.execute(
+            "SELECT title,author,prompt,status FROM api_jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+        trace = conn.execute(
+            "SELECT kind,text,ts FROM job_trace WHERE job_id=? ORDER BY id DESC LIMIT 25",
+            (job_id,),
+        ).fetchall()
+    if not job:
+        conn.close()
+        return jsonify({"error": "not found"}), 404
+    title, author, prompt, status = job
+    trace_text = "\n".join(f"[{k}] {t[:500]}" for k, t, _ in reversed(trace))
+    messages = [
+        {"role": "system", "content":
+            "You are Nemotron, currently working on the job described below. "
+            "Answer the caller's question about the job's status/progress "
+            "briefly and honestly based on the trace."},
+        {"role": "user", "content":
+            f"JOB TITLE: {title}\nSTATUS: {status}\nORIGINAL REQUEST:\n{prompt[:3000]}"
+            f"\n\nRECENT ACTIVITY TRACE:\n{trace_text[:6000]}"
+            f"\n\nCALLER'S QUESTION: {question}"},
+    ]
+    try:
+        r = requests.post(
+            f"{LLAMA_URL}/v1/chat/completions",
+            json={"messages": messages, "max_tokens": 1024,
+                  "temperature": 1.0, "top_p": 0.95,
+                  "chat_template_kwargs": {"enable_thinking": True}},
+            timeout=300,
+        )
+        r.raise_for_status()
+        msg = r.json()["choices"][0]["message"]
+        answer = msg.get("content") or msg.get("reasoning_content") or ""
+        thinking = msg.get("reasoning_content")
+    except Exception as e:  # noqa: BLE001
+        conn.close()
+        return jsonify({"error": f"model unavailable: {e}"}), 503
+
+    ts = now()
+    with _db_lock:
+        conn.execute(
+            "INSERT INTO job_trace (job_id,kind,text,ts) VALUES (?,?,?,?)",
+            (job_id, "caller_question", question, ts))
+        conn.execute(
+            "INSERT INTO job_trace (job_id,kind,text,ts) VALUES (?,?,?,?)",
+            (job_id, "status_reply", answer, ts))
+        conn.commit()
+    conn.close()
+    log_event(f"job #{job_id} status query from {request.remote_addr}: {question[:120]}")
+    return jsonify({"job_id": job_id, "status": status,
+                    "question": question, "answer": answer,
+                    "thinking": thinking})
 
 
 @app.get("/api/jobs/<int:job_id>/trace")
@@ -293,14 +477,16 @@ JOB_PAGE = """<!doctype html>
  a{color:#58a6ff}
  .e{border-left:3px solid #30363d;padding:.35rem .7rem;margin:.35rem 0;white-space:pre-wrap;word-break:break-word;font-size:.82rem}
  .k{color:#8b949e;font-size:.7rem;text-transform:uppercase;letter-spacing:.05em}
- .prompt{border-color:#58a6ff}.thinking{border-color:#a371f7;color:#d2a8ff}
+ .prompt{border-color:#58a6ff}.thinking,.thinking_live{border-color:#a371f7;color:#d2a8ff}
  .tool_call{border-color:#d29922}.tool_result{border-color:#8b949e;color:#8b949e}
  .answer{border-color:#3fb950}.step{border-color:#30363d;color:#8b949e}
  .timeout,.error{border-color:#f85149}
+ .media{border-color:#39c5cf;color:#39c5cf}
  #status{font-weight:bold}
 </style></head><body>
 <h1>Job #%%ID%% <a href="/" style="font-size:.8rem">← dashboard</a></h1>
 <div class="meta" id="meta">loading…</div>
+<div class="meta" id="media"></div>
 <div id="feed"></div>
 <script>
 let last=0;
@@ -309,6 +495,10 @@ async function poll(){
   const j=await (await fetch('/api/jobs/%%ID%%')).json();
   document.getElementById('meta').innerHTML=
    `status: <span id="status">${j.status}</span> &middot; ${j.title||''} &middot; ${j.author||''}@${j.machine||''} (${j.caller_ip||''})`;
+  if(j.media&&j.media.length){
+   document.getElementById('media').innerHTML='attachments: '+j.media.map(
+    m=>`<a href="${m.url}">${m.filename}</a> (${m.mime}, ${m.size}B)`).join(' &middot; ');
+  }
   const t=await (await fetch('/api/jobs/%%ID%%/trace')).json();
   const feed=document.getElementById('feed');
   for(const e of t){ if(e.id>last){
