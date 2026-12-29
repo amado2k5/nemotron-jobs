@@ -249,7 +249,7 @@ PAGE = """<!doctype html>
  table{border-collapse:collapse;width:100%}
  th,td{border:1px solid #30363d;padding:.5rem .75rem;text-align:left;font-size:.9rem}
  th{background:#161b22} a{color:#58a6ff}
- .done{color:#3fb950}.in-progress,.queued{color:#d29922}.failed,.rejected{color:#f85149}
+ .done{color:#3fb950}.in-progress,.queued,.timeout{color:#d29922}.failed,.rejected{color:#f85149}
 </style></head><body>
 <h1>Nemotron job runner</h1>
 <div class="model">model: <b>%%MODEL_STATUS%%</b> &middot; repo:

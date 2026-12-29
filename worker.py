@@ -155,6 +155,8 @@ TOOLS = [
 
 AGENT_MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "15"))
 SHELL_TIMEOUT = int(os.environ.get("SHELL_TIMEOUT", "120"))
+JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "3600"))  # seconds
+REPO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "repo")
 OUTPUT_LIMIT = 12000
 
 
@@ -264,13 +266,40 @@ TOOL_IMPLS = {
 }
 
 
-def agent_loop(prompt):
-    """Run the model with tools until it produces a final answer."""
+def git_push_outputs(msg):
+    """Commit+push any new files in repo/outputs to the nemotron-jobs repo."""
+    import subprocess
+
+    env = dict(os.environ)
+    url = f"https://x-access-token:{TOKEN}@github.com/{REPO}.git"
+    try:
+        subprocess.run(["git", "add", "-A"], cwd=REPO_DIR, env=env,
+                       capture_output=True, timeout=60)
+        subprocess.run(
+            ["git", "-c", "user.name=nemotron-worker",
+             "-c", "user.email=nemotron@local",
+             "commit", "-m", msg],
+            cwd=REPO_DIR, env=env, capture_output=True, timeout=60)
+        p = subprocess.run(["git", "push", url, "HEAD"],
+                           cwd=REPO_DIR, env=env, capture_output=True,
+                           text=True, timeout=120)
+        return p.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def agent_loop(prompt, deadline=None):
+    """Run the model with tools until a final answer or the deadline.
+
+    Returns (text, timed_out)."""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
     ]
     for step in range(AGENT_MAX_STEPS):
+        if deadline and time.time() > deadline:
+            log_event(f"  job hit {JOB_TIMEOUT}s cap at step {step}")
+            return ("(cut off: job reached the 1-hour limit)", True)
         r = requests.post(
             f"{LLAMA_URL}/v1/chat/completions",
             json={
@@ -290,7 +319,7 @@ def agent_loop(prompt):
 
         calls = msg.get("tool_calls") or []
         if not calls:
-            return msg.get("content") or "(empty response)"
+            return (msg.get("content") or "(empty response)", False)
 
         for call in calls:
             name = call["function"]["name"]
@@ -329,7 +358,28 @@ def agent_loop(prompt):
                     "tool_call_id": call["id"],
                     "content": result if isinstance(result, str) else str(result),
                 })
-    return "(stopped: reached max agent steps)"
+    return ("(stopped: reached max agent steps)", False)
+
+
+def handle_timeout_output(job_ref, title, author, prompt, partial, conn, issue=None):
+    """Persist partial work, push to the repo, and tell the caller to resubmit."""
+    fname = f"outputs/timeout-{job_ref}.md"
+    path = os.path.join(REPO_DIR, fname)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(f"# {title}\n\n**Requester:** {author}\n\n## Prompt\n\n{prompt}\n\n"
+                f"## Partial output (cut at 1h)\n\n{partial}\n")
+    pushed = git_push_outputs(f"timeout partial output: job {job_ref}")
+    note = (
+        f"⏱️ This job hit the 1-hour limit and was stopped so other callers "
+        f"get fair use of the queue.\n\n"
+        f"Partial work was saved"
+        + (f" and pushed: `outputs/timeout-{job_ref}.md` in "
+           f"https://github.com/{REPO}" if pushed else " locally")
+        + ".\n\nTo continue: submit a new request asking to continue this "
+          "task — it will join the queue normally."
+    )
+    return note, pushed
 
 
 ask_model = agent_loop
@@ -406,7 +456,14 @@ def process_api_job(conn, job):
     log_event(f"api job #{job_id} '{title}' by {author} claimed")
     upsert_api_job(conn, job_id, "in-progress")
     try:
-        result = ask_model(prompt) or "(empty response)"
+        result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT)
+        result = result or "(empty response)"
+        if timed_out:
+            note, _ = handle_timeout_output(
+                f"api-{job_id}", title, author, prompt, result, conn)
+            upsert_api_job(conn, job_id, "timeout", result=note)
+            log_event(f"api job #{job_id} TIMED OUT at 1h, partial pushed")
+            return
         out_path = os.path.join(OUTPUT_DIR, f"api-job-{job_id}.md")
         with open(out_path, "w") as f:
             f.write(result)
@@ -471,7 +528,16 @@ def process_issue(conn, issue):
         prompt += "\n\n" + issue["body"]
 
     try:
-        result = ask_model(prompt)
+        result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT)
+        if timed_out:
+            note, _ = handle_timeout_output(
+                f"issue-{n}", issue["title"], author, prompt,
+                result or "(no output)", conn)
+            comment(n, note)
+            set_labels(n, ["timeout"])
+            upsert_job(conn, issue, "timeout")
+            log_event(f"gh issue #{n} TIMED OUT at 1h")
+            return
         comment(n, result[:65000] if result else "(empty response)")
         set_labels(n, ["done"])
         upsert_job(conn, issue, "done")
