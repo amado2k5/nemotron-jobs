@@ -140,6 +140,7 @@ def create_job():
     return jsonify({
         "id": job_id,
         "status": "queued",
+        "live_trace": f"http://192.168.2.144:8787/job/{job_id}",
         "info": (
             "Job queued. Rules: ONE active request per IP — your next request "
             "is accepted only after this one completes (done/timeout-completion/"
@@ -150,8 +151,10 @@ def create_job():
             "outputs/ and you may resubmit to continue. Poll GET /api/jobs/"
             f"{job_id} for status: queued -> in-progress -> done | "
             "timeout-completion | "
-            "failed. Large results are archived to GitHub and linked via "
-            "gh_issue. Dashboard: http://192.168.2.144:8787"
+            "failed | stuck. Watch it work live (verbose trace: thinking, "
+            f"tool calls, output): http://192.168.2.144:8787/job/{job_id} . "
+            "Large results are archived to GitHub under outputs/job-<id>/. "
+            "Dashboard: http://192.168.2.144:8787"
         ),
     }), 201
 
@@ -375,7 +378,7 @@ PAGE = """<!doctype html>
  table{border-collapse:collapse;width:100%}
  th,td{border:1px solid #30363d;padding:.5rem .75rem;text-align:left;font-size:.9rem}
  th{background:#161b22} a{color:#58a6ff}
- .done{color:#3fb950}.in-progress,.queued,.timeout-completion{color:#d29922}.failed,.rejected{color:#f85149}
+ .done{color:#3fb950}.in-progress,.queued,.timeout-completion{color:#d29922}.stuck{color:#f0883e}.failed,.rejected{color:#f85149}
 </style></head><body>
 <h1>Nemotron job runner</h1>
 <div class="model">model: <b>%%MODEL_STATUS%%</b> &middot; repo:

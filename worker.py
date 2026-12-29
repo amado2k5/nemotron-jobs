@@ -497,8 +497,8 @@ def process_api_job(conn, job):
             cur_status = conn.execute(
                 "SELECT status FROM api_jobs WHERE id=?", (job_id,)
             ).fetchone()
-        if cur_status and cur_status[0] == "cancelled":
-            log_event(f"api job #{job_id} was cancelled mid-run; discarding result")
+        if cur_status and cur_status[0] in ("cancelled", "stuck", "failed"):
+            log_event(f"api job #{job_id} was {cur_status[0]} mid-run; discarding result")
             return
         if timed_out:
             note, _ = handle_timeout_output(
@@ -614,6 +614,45 @@ def process_issue(conn, issue):
         log_event(f"gh issue #{n} FAILED: {e}")
 
 
+STUCK_WARN_S = int(os.environ.get("STUCK_WARN_S", "600"))    # silent 10min -> stuck
+STUCK_KILL_S = int(os.environ.get("STUCK_KILL_S", "1800"))   # silent 30min -> failed
+
+
+def detect_stuck_jobs(conn):
+    """Flag in-progress jobs whose trace has gone silent, and kill zombies."""
+    now = datetime.now(timezone.utc)
+    with _db_lock:
+        rows = conn.execute(
+            "SELECT j.id, j.title, j.author, j.updated_at,"
+            " (SELECT MAX(t.ts) FROM job_trace t WHERE t.job_id=j.id)"
+            " FROM api_jobs j WHERE j.status IN ('in-progress','stuck')"
+        ).fetchall()
+        for jid, title, author, updated, last_ts in rows:
+            ref = last_ts or updated
+            try:
+                silent = (now - datetime.fromisoformat(ref)).total_seconds()
+            except Exception:
+                continue
+            if silent > STUCK_KILL_S:
+                conn.execute(
+                    "UPDATE api_jobs SET status='failed', updated_at=?,"
+                    " result=? WHERE id=?",
+                    (now.isoformat(),
+                     f"Killed: no progress for {int(silent//60)} minutes — "
+                     "the worker stopped hearing from this job. Please "
+                     "resubmit; your request will rejoin the queue.", jid),
+                )
+                conn.commit()
+                log_event(f"api job #{jid} KILLED (silent {int(silent)}s)")
+            elif silent > STUCK_WARN_S:
+                conn.execute(
+                    "UPDATE api_jobs SET status='stuck', updated_at=? WHERE id=?",
+                    (now.isoformat(), jid),
+                )
+                conn.commit()
+                log_event(f"api job #{jid} flagged STUCK (silent {int(silent)}s)")
+
+
 HOST_IPS = {"127.0.0.1", "::1", "localhost"}
 HOST_IPS.add(os.environ.get("HOST_LAN_IP", "192.168.2.144"))
 TOTAL_SLOTS = MAX_PARALLEL_SMALL
@@ -663,8 +702,10 @@ def main():
                 time.sleep(POLL_SECONDS)
                 continue
             if free <= 0:
+                detect_stuck_jobs(conn)
                 time.sleep(3)
                 continue
+            detect_stuck_jobs(conn)
 
             r = requests.get(
                 f"{API}/repos/{REPO}/issues",
