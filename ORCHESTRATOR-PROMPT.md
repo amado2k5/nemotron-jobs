@@ -29,6 +29,12 @@ RULES — read carefully
   - Cancel your own job: POST /api/jobs/<id>/cancel (same IP only).
   - Poll GET /api/jobs/<id> every 30-60s until status is done.
     Statuses: queued -> in-progress -> done | timeout-completion | failed.
+  - ASK NEMOTRON about a job: POST /api/jobs/<id>/ask
+    {"question": "what are you doing?"} -> the model answers with its live
+    status/progress inline (takes a minute or two, it thinks first).
+  - WATCH IT WORK LIVE (verbose trace — thinking, tool calls, output,
+    auto-refreshing): http://192.168.2.144:8787/job/<id>
+    Share this link with the human when you report progress.
   - Jobs cap at 1 hour. On timeout-completion, partial work is pushed to
     github.com/amado2k5/nemotron-jobs under outputs/ — resubmit a NEW
     request asking to continue; it rejoins the queue.
