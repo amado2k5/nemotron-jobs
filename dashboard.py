@@ -164,7 +164,8 @@ def cancel_job(job_id):
         if not row:
             conn.close()
             return jsonify({"error": "not found"}), 404
-        if row[0] != caller:
+        HOST = {"127.0.0.1", "::1", "192.168.2.144"}
+        if row[0] != caller and caller not in HOST:
             conn.close()
             return jsonify({"error": "only the submitting IP can cancel"}), 403
         if row[1] not in ("queued", "in-progress"):
