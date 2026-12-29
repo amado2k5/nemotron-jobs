@@ -59,6 +59,10 @@ CREATE TABLE IF NOT EXISTS access_requests (
     status TEXT DEFAULT 'pending',
     output TEXT, created_at TEXT, updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS job_trace (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER, kind TEXT, text TEXT, ts TEXT
+);
 """
 
 
@@ -252,6 +256,69 @@ def get_result(job_id):
     return jsonify({"status": "done", "result": row[1]})
 
 
+@app.get("/api/jobs/<int:job_id>/trace")
+def job_trace(job_id):
+    conn = db()
+    with _db_lock:
+        rows = conn.execute(
+            "SELECT id,kind,text,ts FROM job_trace WHERE job_id=? ORDER BY id",
+            (job_id,),
+        ).fetchall()
+    conn.close()
+    return jsonify([{"id": r[0], "kind": r[1], "text": r[2], "ts": r[3]} for r in rows])
+
+
+JOB_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Job %%ID%% — Nemotron live</title>
+<style>
+ body{font-family:ui-monospace,monospace;margin:1.5rem;background:#0d1117;color:#e6edf3}
+ h1{font-size:1.1rem} .meta{color:#8b949e;margin-bottom:1rem}
+ a{color:#58a6ff}
+ .e{border-left:3px solid #30363d;padding:.35rem .7rem;margin:.35rem 0;white-space:pre-wrap;word-break:break-word;font-size:.82rem}
+ .k{color:#8b949e;font-size:.7rem;text-transform:uppercase;letter-spacing:.05em}
+ .prompt{border-color:#58a6ff}.thinking{border-color:#a371f7;color:#d2a8ff}
+ .tool_call{border-color:#d29922}.tool_result{border-color:#8b949e;color:#8b949e}
+ .answer{border-color:#3fb950}.step{border-color:#30363d;color:#8b949e}
+ .timeout,.error{border-color:#f85149}
+ #status{font-weight:bold}
+</style></head><body>
+<h1>Job #%%ID%% <a href="/" style="font-size:.8rem">← dashboard</a></h1>
+<div class="meta" id="meta">loading…</div>
+<div id="feed"></div>
+<script>
+let last=0;
+async function poll(){
+ try{
+  const j=await (await fetch('/api/jobs/%%ID%%')).json();
+  document.getElementById('meta').innerHTML=
+   `status: <span id="status">${j.status}</span> &middot; ${j.title||''} &middot; ${j.author||''}@${j.machine||''} (${j.caller_ip||''})`;
+  const t=await (await fetch('/api/jobs/%%ID%%/trace')).json();
+  const feed=document.getElementById('feed');
+  for(const e of t){ if(e.id>last){
+    last=e.id;
+    const d=document.createElement('div');
+    d.className='e '+e.kind;
+    d.innerHTML=`<div class="k">${e.kind} &middot; ${e.ts.slice(11,19)}</div>`+
+      document.createTextNode(e.text).textContent.replace(/</g,'&lt;');
+    feed.appendChild(d);
+  }}
+  if(j.status==='done'&&!document.getElementById('res')){
+   const d=document.createElement('div');
+   d.id='res';d.className='e answer';
+   d.textContent='RESULT:\\n'+(j.result||'');
+   feed.appendChild(d);
+  }
+ }catch(e){}
+}
+poll();setInterval(poll,3000);
+</script></body></html>"""
+
+
+@app.get("/job/<int:job_id>")
+def job_page(job_id):
+    return JOB_PAGE.replace("%%ID%%", str(job_id))
+
+
 # ------------------------ access requests -------------------------------
 
 @app.post("/api/requests/<int:rid>/approve")
@@ -332,7 +399,9 @@ def index():
     jobs = list_jobs().get_json()
     rows = ""
     for j in jobs[:200]:
-        if j["source"] == "github":
+        if j["source"] == "api":
+            link = f'<a href="/job/{j["id"]}">#{j["id"]}</a>'
+        elif j["source"] == "github":
             link = f'<a href="https://github.com/{REPO}/issues/{j["id"]}">#{j["id"]}</a>'
         elif j["gh_issue"]:
             link = f'#{j["id"]} (<a href="https://github.com/{REPO}/issues/{j["gh_issue"]}">gh</a>)'

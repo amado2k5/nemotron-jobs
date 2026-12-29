@@ -288,18 +288,22 @@ def git_push_outputs(msg):
         return False
 
 
-def agent_loop(prompt, deadline=None):
+def agent_loop(prompt, deadline=None, trace=lambda k, t: None):
     """Run the model with tools until a final answer or the deadline.
 
+    trace(kind, text) is called on every step/tool I/O for live viewing.
     Returns (text, timed_out)."""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
     ]
+    trace("prompt", prompt)
     for step in range(AGENT_MAX_STEPS):
         if deadline and time.time() > deadline:
             log_event(f"  job hit {JOB_TIMEOUT}s cap at step {step}")
+            trace("timeout", f"job reached the {JOB_TIMEOUT}s cap at step {step}")
             return ("(cut off: job reached the 1-hour limit)", True)
+        trace("step", f"--- model call, step {step + 1} ---")
         r = requests.post(
             f"{LLAMA_URL}/v1/chat/completions",
             json={
@@ -317,10 +321,14 @@ def agent_loop(prompt, deadline=None):
         msg = r.json()["choices"][0]["message"]
         messages.append(msg)
 
+        if msg.get("reasoning_content"):
+            trace("thinking", msg["reasoning_content"][:4000])
         calls = msg.get("tool_calls") or []
         if not calls:
-            return (msg.get("content") or msg.get("reasoning_content")
-                    or "(empty response)", False)
+            final = (msg.get("content") or msg.get("reasoning_content")
+                     or "(empty response)")
+            trace("answer", final[:4000])
+            return (final, False)
 
         for call in calls:
             name = call["function"]["name"]
@@ -330,6 +338,7 @@ def agent_loop(prompt, deadline=None):
                 args = _json.loads(call["function"].get("arguments") or "{}")
             except Exception:
                 args = {}
+            trace("tool_call", f"{name}({args})")
             impl = TOOL_IMPLS.get(name)
             if impl is None:
                 result = {"error": f"unknown tool {name}"}
@@ -338,6 +347,8 @@ def agent_loop(prompt, deadline=None):
                     result = impl(args)
                 except Exception as e:  # noqa: BLE001
                     result = {"error": str(e)}
+            if not (isinstance(result, dict) and result.get("image_b64")):
+                trace("tool_result", str(result)[:4000])
 
             if isinstance(result, dict) and result.get("image_b64"):
                 messages.append({
@@ -406,9 +417,30 @@ def db():
             command TEXT, reason TEXT,
             status TEXT DEFAULT 'pending',
             output TEXT, created_at TEXT, updated_at TEXT
-        );"""
+        );
+        CREATE TABLE IF NOT EXISTS job_trace (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER, kind TEXT, text TEXT, ts TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_trace_job ON job_trace(job_id, id);"""
     )
     return conn
+
+
+def make_tracer(conn, job_id):
+    """Return a fn(kind, text) that appends a live trace row for a job."""
+    def trace(kind, text):
+        try:
+            with _db_lock:
+                conn.execute(
+                    "INSERT INTO job_trace (job_id,kind,text,ts) VALUES (?,?,?,?)",
+                    (job_id, kind, str(text)[:8000],
+                     datetime.now(timezone.utc).isoformat()),
+                )
+                conn.commit()
+        except Exception:
+            pass
+    return trace
 
 
 def upsert_job(conn, issue, status, error=None):
@@ -456,8 +488,9 @@ def process_api_job(conn, job):
     job_id, title, author, prompt = job["id"], job["title"], job["author"], job["prompt"]
     log_event(f"api job #{job_id} '{title}' by {author} claimed")
     upsert_api_job(conn, job_id, "in-progress")
+    tracer = make_tracer(conn, job_id)
     try:
-        result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT)
+        result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT, tracer)
         result = result or "(empty response)"
         # Caller may have cancelled while we were generating.
         with _db_lock:
@@ -477,8 +510,21 @@ def process_api_job(conn, job):
         with open(out_path, "w") as f:
             f.write(result)
         gh_issue = None
-        # Big final outputs are archived on GitHub; small ones stay in the DB.
+        # Big final outputs get their own folder pushed to the repo; the
+        # caller is told exactly where to fetch them.
         if len(result) > LARGE_REQUEST_CHARS:
+            job_dir = os.path.join(REPO_DIR, "outputs", f"job-{job_id}")
+            os.makedirs(job_dir, exist_ok=True)
+            with open(os.path.join(job_dir, "result.md"), "w") as f:
+                f.write(result)
+            with open(os.path.join(job_dir, "prompt.md"), "w") as f:
+                f.write(f"# {title}\n\n**Requester:** {author}\n\n{prompt}\n")
+            pushed = git_push_outputs(f"output: job {job_id} — {title[:60]}")
+            if pushed:
+                result += (
+                    f"\n\n---\n📦 Full output pushed to "
+                    f"https://github.com/{REPO}/tree/main/outputs/job-{job_id}"
+                )
             gh_issue = create_gh_issue(
                 f"[api #{job_id}] {title}",
                 f"**Requester:** {author}\n**Full output file:** `{out_path}`"
@@ -545,7 +591,8 @@ def process_issue(conn, issue):
         prompt += "\n\n" + issue["body"]
 
     try:
-        result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT)
+        result, timed_out = ask_model(
+            prompt, time.time() + JOB_TIMEOUT, make_tracer(conn, -n))
         if timed_out:
             note, _ = handle_timeout_output(
                 f"issue-{n}", issue["title"], author, prompt,
