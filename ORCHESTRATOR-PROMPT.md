@@ -15,8 +15,12 @@ You never do the work yourself — you submit, track, and synthesize.
 
 FAST PATH (preferred for normal requests — no GitHub needed)
   POST http://192.168.2.144:8787/api/jobs
-       {"title": "...", "prompt": "...", "author": "your-name"}
+       {"title": "...", "prompt": "...", "author": "your-name",
+        "machine": "your-machine-name", "ip": "your-machine-IP"}
     -> returns {"id": N}
+  `machine` and `ip` are REQUIRED — use this machine's hostname and LAN IP
+  (on macOS: `scutil --get LocalHostName` and `ipconfig getifaddr en0`).
+  The server also records the request's source IP independently.
   GET  http://192.168.2.144:8787/api/jobs/N
     -> {"status": "queued|in-progress|done|failed", "result": "...",
         "gh_issue": <n or null>}

@@ -84,25 +84,41 @@ def model_status():
 
 # ----------------------------- REST API ---------------------------------
 
+def _ensure_cols(conn):
+    for col in ("machine", "caller_ip"):
+        try:
+            conn.execute(f"ALTER TABLE api_jobs ADD COLUMN {col} TEXT")
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
+
+
 @app.post("/api/jobs")
 def create_job():
     data = request.get_json(force=True, silent=True) or {}
     prompt = (data.get("prompt") or "").strip()
+    machine = (data.get("machine") or "").strip()
+    caller_ip = (data.get("ip") or "").strip() or request.remote_addr or ""
     if not prompt:
         return jsonify({"error": "prompt is required"}), 400
+    if not machine:
+        return jsonify({"error": "machine (your machine name) is required"}), 400
+    if not caller_ip:
+        return jsonify({"error": "ip is required"}), 400
     title = (data.get("title") or prompt[:80]).strip()
     author = (data.get("author") or "api").strip()
     conn = db()
+    _ensure_cols(conn)
     with _db_lock:
         cur = conn.execute(
-            "INSERT INTO api_jobs (title,author,prompt,status,created_at,updated_at)"
-            " VALUES (?,?,?,'queued',?,?)",
-            (title, author, prompt, now(), now()),
+            "INSERT INTO api_jobs (title,author,prompt,machine,caller_ip,status,"
+            "created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)",
+            (title, author, prompt, machine, caller_ip, now(), now()),
         )
         conn.commit()
         job_id = cur.lastrowid
     conn.close()
-    log_event(f"job #{job_id} submitted by {author}: {title!r} ({len(prompt)} chars)")
+    log_event(f"job #{job_id} submitted by {author}@{machine}({caller_ip}): {title!r}")
     return jsonify({"id": job_id, "status": "queued"}), 201
 
 
@@ -115,26 +131,29 @@ def _api_job_dict(row):
 @app.get("/api/jobs")
 def list_jobs():
     conn = db()
+    _ensure_cols(conn)
     with _db_lock:
         api_rows = conn.execute(
-            "SELECT id,title,author,status,NULL,gh_issue,created_at,updated_at,error"
-            " FROM api_jobs ORDER BY id DESC LIMIT 200"
+            "SELECT id,title,author,status,machine,caller_ip,gh_issue,"
+            "created_at,updated_at,error FROM api_jobs ORDER BY id DESC LIMIT 200"
         ).fetchall()
         gh_rows = conn.execute(
-            "SELECT issue_number,title,author,status,NULL,issue_number,"
+            "SELECT issue_number,title,author,status,NULL,NULL,issue_number,"
             "created_at,updated_at,error FROM jobs ORDER BY issue_number DESC LIMIT 200"
         ).fetchall()
     conn.close()
     jobs = []
     for r in api_rows:
-        j = _api_job_dict(r)
+        j = dict(zip(
+            ("id", "title", "author", "status", "machine", "caller_ip",
+             "gh_issue", "created_at", "updated_at", "error"), r))
         j["source"] = "api"
-        j.pop("result", None)
         jobs.append(j)
     for r in gh_rows:
-        j = _api_job_dict(r)
+        j = dict(zip(
+            ("id", "title", "author", "status", "machine", "caller_ip",
+             "gh_issue", "created_at", "updated_at", "error"), r))
         j["source"] = "github"
-        j.pop("result", None)
         jobs.append(j)
     jobs.sort(key=lambda j: j["created_at"] or "", reverse=True)
     return jsonify(jobs)
@@ -145,13 +164,15 @@ def get_job(job_id):
     conn = db()
     with _db_lock:
         row = conn.execute(
-            "SELECT id,title,author,status,result,gh_issue,created_at,updated_at,error"
-            " FROM api_jobs WHERE id=?", (job_id,),
+            "SELECT id,title,author,status,result,gh_issue,machine,caller_ip,"
+            "created_at,updated_at,error FROM api_jobs WHERE id=?", (job_id,),
         ).fetchone()
     conn.close()
     if not row:
         return jsonify({"error": "not found"}), 404
-    j = _api_job_dict(row)
+    j = dict(zip(
+        ("id", "title", "author", "status", "result", "gh_issue",
+         "machine", "caller_ip", "created_at", "updated_at", "error"), row))
     if j["gh_issue"]:
         j["github_url"] = f"https://github.com/{REPO}/issues/{j['gh_issue']}"
     return jsonify(j)
@@ -234,7 +255,7 @@ PAGE = """<!doctype html>
 <div class="model">model: <b>%%MODEL_STATUS%%</b> &middot; repo:
  <a href="https://github.com/%%REPO%%">%%REPO%%</a> &middot;
  submit: POST /api/jobs or open an issue labeled <code>task</code></div>
-<table><tr><th>#</th><th>Src</th><th>Title</th><th>By</th><th>Status</th><th>Submitted</th><th>Updated</th></tr>
+<table><tr><th>#</th><th>Src</th><th>Title</th><th>By</th><th>Machine</th><th>IP</th><th>Status</th><th>Submitted</th><th>Updated</th></tr>
 %%ROWS%%
 </table>
 <h2 style="font-size:1.1rem;margin-top:2rem">Access requests</h2>
@@ -261,6 +282,7 @@ def index():
         rows += (
             f'<tr><td>{link}</td><td>{j["source"]}</td>'
             f"<td>{j['title']}</td><td>{j['author']}</td>"
+            f"<td>{j.get('machine') or '-'}</td><td>{j.get('caller_ip') or '-'}</td>"
             f'<td class="{j["status"]}">{j["status"]}</td>'
             f"<td>{(j['created_at'] or '')[:19]}</td>"
             f"<td>{(j['updated_at'] or '')[:19]}</td></tr>"
