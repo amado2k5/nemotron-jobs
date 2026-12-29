@@ -311,6 +311,17 @@ def send_devin_message():
     conn.close()
     log_event(f"inbox #{mid} from {machine or '?'}({caller_ip}): "
               f"{message[:120]!r}")
+    # File-drop for the Devin watcher subagent: one file per message.
+    try:
+        drop_dir = "/tmp/devin-inbox"
+        os.makedirs(drop_dir, exist_ok=True)
+        p = os.path.join(drop_dir, f"msg-{mid}.json")
+        with open(p, "w") as f:
+            json.dump({"id": mid, "message": message, "machine": machine,
+                       "caller_ip": caller_ip, "created_at": now()}, f)
+        os.chmod(p, 0o666)
+    except Exception:
+        pass
     return jsonify({
         "id": mid, "status": "pending",
         "info": "Message queued for Devin. Check the reply with "
@@ -367,6 +378,106 @@ def reply_inbox(mid):
     conn.close()
     log_event(f"inbox #{mid} answered")
     return jsonify({"id": mid, "status": "answered"})
+
+
+INBOX_PAGE = """<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Devin Inbox</title>
+<style>
+ body{font-family:-apple-system,system-ui,sans-serif;margin:0;background:#0d1117;color:#e6edf3;display:flex;flex-direction:column;height:100vh;height:100dvh}
+ header{padding:.7rem 1rem;background:#161b22;border-bottom:1px solid #30363d;font-size:.9rem}
+ header a{color:#58a6ff;text-decoration:none;font-size:.78rem}
+ #chat{flex:1;overflow-y:auto;padding:1rem;display:flex;flex-direction:column;gap:.5rem;-webkit-overflow-scrolling:touch}
+ .msg{max-width:70%;padding:.55rem .85rem;border-radius:14px;font-size:.9rem;white-space:pre-wrap;word-break:break-word}
+ .you{align-self:flex-end;background:#1f6feb;border-bottom-right-radius:4px}
+ .devin{align-self:flex-start;background:#21262d;border:1px solid #30363d;border-bottom-left-radius:4px}
+ .meta{font-size:.68rem;color:#8b949e;margin-top:.25rem}
+ .pending{opacity:.75}
+ #composer{display:flex;flex-wrap:wrap;gap:.5rem;padding:.7rem 1rem;background:#161b22;border-top:1px solid #30363d;padding-bottom:calc(.7rem + env(safe-area-inset-bottom))}
+ #sw{width:9rem} #txt{flex:1;min-width:10rem}
+ input,button{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:.55rem .8rem;font-size:16px}
+ button{background:#1f6feb;border:none;cursor:pointer}
+ button:hover{background:#388bfd}
+ @media (max-width:600px){
+  .msg{max-width:88%;font-size:.95rem}
+  #chat{padding:.7rem}
+  #composer{gap:.4rem;padding:.55rem .6rem;padding-bottom:calc(.55rem + env(safe-area-inset-bottom))}
+  #sw{flex:1 1 40%;width:auto}
+  #who{flex:1 1 40%}
+  #txt{flex:1 1 70%}
+  button{flex:1 1 24%;padding:.6rem}
+ }
+</style></head><body>
+<header><b>Devin Inbox</b> — private chat with the operator AI on this Mac
+ &nbsp;<a href="/">← dashboard</a></header>
+<div id="chat"></div>
+<div id="composer">
+ <input id="sw" placeholder="safe word" type="password">
+ <input id="who" placeholder="your machine name">
+ <input id="txt" placeholder="message Devin…" autofocus>
+ <button onclick="send()">Send</button>
+</div>
+<script>
+const chat=document.getElementById('chat'),txt=document.getElementById('txt'),
+      sw=document.getElementById('sw'),who=document.getElementById('who');
+sw.value=localStorage.devin_sw||'';who.value=localStorage.devin_who||'';
+async function poll(){
+ try{
+  const rows=await (await fetch('/api/inbox')).json();
+  rows.sort((a,b)=>a.id-b.id);
+  chat.innerHTML='';
+  for(const m of rows){
+   const d=document.createElement('div');
+   d.className='msg you'+(m.status==='pending'?' pending':'');
+   d.innerHTML=m.message.replace(/</g,'&lt;')+
+    `<div class="meta">#${m.id} · ${m.machine||''} ${m.caller_ip||''} · ${m.status}</div>`;
+   chat.appendChild(d);
+   if(m.reply){
+    const r=document.createElement('div');
+    r.className='msg devin';
+    r.innerHTML=m.reply.replace(/</g,'&lt;')+
+     `<div class="meta">Devin · ${m.updated_at||''}</div>`;
+    chat.appendChild(r);
+   }
+  }
+  chat.scrollTop=chat.scrollHeight;
+ }catch(e){}
+}
+async function send(){
+ if(!sw.value||!txt.value)return;
+ localStorage.devin_sw=sw.value;localStorage.devin_who=who.value;
+ const r=await fetch('/api/inbox',{method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({message:txt.value,safeword:sw.value,machine:who.value})});
+ if(r.status===401){alert('wrong safe word');return}
+ txt.value='';poll();
+}
+txt.addEventListener('keydown',e=>{if(e.key==='Enter')send()});
+poll();setInterval(poll,3000);
+</script></body></html>"""
+
+
+def _lan_only():
+    """Allow only private/LAN callers (loopback, RFC1918, link-local)."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(request.remote_addr or "")
+        if ip.is_private or ip.is_loopback or ip.is_link_local:
+            return None
+    except ValueError:
+        pass
+    return jsonify({"error": "LAN only"}), 403
+
+
+@app.before_request
+def guard_inbox():
+    if request.path.startswith("/inbox") or request.path.startswith("/api/inbox"):
+        return _lan_only()
+    return None
+
+
+@app.get("/inbox")
+def inbox_page():
+    return INBOX_PAGE
 
 
 @app.post("/api/jobs/<int:job_id>/cancel")
@@ -668,7 +779,7 @@ def list_requests():
 # ---------------------------- dashboard ---------------------------------
 
 PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="15">
+<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">
 <title>Nemotron Jobs</title>
 <style>
  body{font-family:-apple-system,system-ui,sans-serif;margin:2rem;background:#0d1117;color:#e6edf3}
