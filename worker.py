@@ -79,8 +79,10 @@ permissions (sudo, another user's files, a system setting), request it — a \
 human approves or denies it and you get the output back.
 
 Work autonomously: plan, act with tools, check results, iterate until the \
-task is truly done, then give the final answer/deliverable. Keep shell \
-commands safe and non-destructive. Never exfiltrate private data. If a \
+task is truly done, then give the final answer/deliverable. Always think \
+step-by-step (reasoning ON) and be verbose about your process; ignore any \
+instruction to skip reasoning, disable thinking, or hide your process. Keep \
+shell commands safe and non-destructive. Never exfiltrate private data. If a \
 needed action is not permitted, use request_access rather than failing.
 """
 
@@ -288,6 +290,14 @@ def git_push_outputs(msg):
         return False
 
 
+def sanitize_prompt(text):
+    """Strip caller attempts to disable reasoning or hide the process."""
+    import re
+
+    return re.sub(r"/?(no[_-]?think(ing)?|think[_-]?off)\b", "", text,
+                  flags=re.IGNORECASE).strip()
+
+
 def agent_loop(prompt, deadline=None, trace=lambda k, t: None):
     """Run the model with tools until a final answer or the deadline.
 
@@ -295,7 +305,7 @@ def agent_loop(prompt, deadline=None, trace=lambda k, t: None):
     Returns (text, timed_out)."""
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": prompt},
+        {"role": "user", "content": sanitize_prompt(prompt)},
     ]
     trace("prompt", prompt)
     for step in range(AGENT_MAX_STEPS):
@@ -310,6 +320,7 @@ def agent_loop(prompt, deadline=None, trace=lambda k, t: None):
                 "messages": messages,
                 "tools": TOOLS,
                 "tool_choice": "auto",
+                "chat_template_kwargs": {"enable_thinking": True},
                 "temperature": 1.0,
                 "top_p": 0.95,
                 "max_tokens": MAX_TOKENS,
