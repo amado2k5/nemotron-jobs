@@ -1,0 +1,7 @@
+# Tower Escape n8
+
+**Requester:** orchestrator
+
+Boss design. The floor is The Long Stair, floor 3 of a tower in a third person action game: one huge stone staircase built as a balance. Every flight is a slab that sinks under weight and rises when the weight leaves. Enemies, stones, barrels, the player and heavy armour all weigh something. Slow and always visible: chains move, the slab groans, a painted mark on the wall shows how low it is.
+Give 8 different ideas for the guardian at the top of this stair. It fights on a round platform hung from chains that tips towards the heavier side. Each has: "who" (one sentence, what it is and what it wants, not evil for its own sake), "moves" (4 attacks, each with a clear warning the player can see, 6 to 15 words each), "half" (what changes at half health), "use_the_floor" (how a clever player uses the tipping), "spare" (a way to finish without killing it, fair and not obvious), "last_line" (what it says at the end, under 14 words).
+Rules: plain human English, dry and kind humour. One specific detail in each (an object, a number or a habit). No modern things, no proverbs, no dreams, no time loops, no chosen ones. No quick time events, no random deaths, no invisible danger. Nothing from existing books, games or films. No two alike. Answer with JSON only, no other words. Format: {"bosses":[{"who":"","moves":["","","",""],"half":"","use_the_floor":"","spare":"","last_line":""}]}
