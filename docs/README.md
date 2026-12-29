@@ -9,3 +9,5 @@
 6. `05-prompts.md` — system prompt + orchestrator prompt.
 7. `06-use-cases.md` — how the family uses it.
 8. `07-runbook.md` — logs, restart/recovery, tunables, known limits.
+9. `08-end-to-end-flows.md` — prompt lifecycle, media pipeline, status
+   surfaces, forced-verbosity flags, Devin's role.
