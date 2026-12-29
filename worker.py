@@ -514,6 +514,12 @@ def fair_allowance(ips):
 
 def main():
     conn = db()
+    # Orphaned in-progress jobs (from a previous worker run) go back to the queue.
+    with _db_lock:
+        conn.execute(
+            "UPDATE api_jobs SET status='queued' WHERE status='in-progress'"
+        )
+        conn.commit()
     pool = ThreadPoolExecutor(max_workers=TOTAL_SLOTS)
     running = {}  # future -> ip bucket
     print(f"Worker started. Repo={REPO} llama={LLAMA_URL}", flush=True)
