@@ -52,6 +52,7 @@ MEDIA_DIR = os.environ.get(
     "NEMOTRON_MEDIA_DIR",
     "/Volumes/exmicroSD/nemotron-outputs/media")
 os.makedirs(MEDIA_DIR, exist_ok=True)
+DEVIN_SAFEWORD = os.environ.get("DEVIN_SAFEWORD", "Halal2026")
 
 
 def log_event(msg):
@@ -86,6 +87,12 @@ CREATE TABLE IF NOT EXISTS media (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     filename TEXT, mime TEXT, path TEXT,
     size INTEGER, created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS devin_inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message TEXT, machine TEXT, caller_ip TEXT,
+    status TEXT DEFAULT 'pending', reply TEXT,
+    created_at TEXT, updated_at TEXT
 );
 """
 
@@ -272,6 +279,94 @@ def get_media(mid):
     from flask import send_file
     return send_file(row[2], mimetype=row[1],
                      download_name=row[0])
+
+
+# ----------------------- devin remote inbox -----------------------------
+
+@app.post("/api/inbox")
+def send_devin_message():
+    """Remote messages for Devin (the operator AI). Requires the safe word.
+
+    POST {"message": "...", "safeword": "...", "machine": "..."} — 401 on
+    wrong/missing safeword. Devin reads pending messages via GET /api/inbox
+    and replies here; check replies with GET /api/inbox?id=<id>."""
+    data = request.get_json(force=True, silent=True) or {}
+    if data.get("safeword") != DEVIN_SAFEWORD:
+        log_event(f"inbox REJECTED (bad safeword) from {request.remote_addr}")
+        return jsonify({"error": "invalid safeword"}), 401
+    message = (data.get("message") or "").strip()
+    if not message:
+        return jsonify({"error": "message is required"}), 400
+    machine = (data.get("machine") or "").strip()
+    caller_ip = request.remote_addr or ""
+    conn = db()
+    with _db_lock:
+        cur = conn.execute(
+            "INSERT INTO devin_inbox (message,machine,caller_ip,created_at,"
+            "updated_at) VALUES (?,?,?,?,?)",
+            (message[:8000], machine[:200], caller_ip, now(), now()),
+        )
+        conn.commit()
+        mid = cur.lastrowid
+    conn.close()
+    log_event(f"inbox #{mid} from {machine or '?'}({caller_ip}): "
+              f"{message[:120]!r}")
+    return jsonify({
+        "id": mid, "status": "pending",
+        "info": "Message queued for Devin. Check the reply with "
+                f"GET /api/inbox/{mid} — responses appear when Devin "
+                "processes the inbox on this machine.",
+    }), 201
+
+
+@app.get("/api/inbox")
+def list_inbox():
+    conn = db()
+    with _db_lock:
+        rows = conn.execute(
+            "SELECT id,message,machine,caller_ip,status,reply,created_at,"
+            "updated_at FROM devin_inbox ORDER BY id DESC LIMIT 50",
+        ).fetchall()
+    conn.close()
+    return jsonify([dict(zip(
+        ("id", "message", "machine", "caller_ip", "status", "reply",
+         "created_at", "updated_at"), r)) for r in rows])
+
+
+@app.get("/api/inbox/<int:mid>")
+def get_inbox_message(mid):
+    conn = db()
+    with _db_lock:
+        row = conn.execute(
+            "SELECT id,message,machine,caller_ip,status,reply,created_at,"
+            "updated_at FROM devin_inbox WHERE id=?", (mid,),
+        ).fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"error": "not found"}), 404
+    return jsonify(dict(zip(
+        ("id", "message", "machine", "caller_ip", "status", "reply",
+         "created_at", "updated_at"), row)))
+
+
+@app.post("/api/inbox/<int:mid>/reply")
+def reply_inbox(mid):
+    """Write Devin's reply to a message (called by Devin on this machine)."""
+    data = request.get_json(force=True, silent=True) or {}
+    reply = (data.get("reply") or "").strip()
+    if not reply:
+        return jsonify({"error": "reply is required"}), 400
+    conn = db()
+    with _db_lock:
+        conn.execute(
+            "UPDATE devin_inbox SET status='answered', reply=?, updated_at=?"
+            " WHERE id=?",
+            (reply[:16000], now(), mid),
+        )
+        conn.commit()
+    conn.close()
+    log_event(f"inbox #{mid} answered")
+    return jsonify({"id": mid, "status": "answered"})
 
 
 @app.post("/api/jobs/<int:job_id>/cancel")
