@@ -41,6 +41,15 @@ RULES — read carefully
   - The remote model is an autonomous agent: it has shell, can install
     tools, fetch URLs, and can request escalated access for things outside
     its permissions (a human approves or denies).
+  - ATTACH FILES (images, video, audio, pdf, word, text, any file):
+      1. POST /api/media  — multipart field `file` or JSON
+         {"b64": "...", "filename": "...", "mime": "..."}
+         -> returns {"id": M, "url": "..."}
+      2. Add "media": [M] to the job POST body.
+    Images are injected straight into the model (it sees them); video is
+    processed as sampled frames (needs ffmpeg — the agent can install it);
+    audio is transcribed first; pdf/word/text docs are extracted as text.
+    The job page shows attachments and confirms Nemotron received them.
   - Put EVERYTHING the model needs in the prompt — it has no other context.
   - Large results are auto-archived to GitHub (gh_issue field links them).
 
