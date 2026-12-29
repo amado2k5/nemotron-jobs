@@ -670,7 +670,9 @@ def main():
                     break
                 ip = p["ip"]
                 used = running_by_ip.get(ip, 0)
-                if used < allowance.get(ip, 0):
+                # Hard rule: never more than one running job per IP, so the
+                # other machines always find a free slot.
+                if used < min(allowance.get(ip, 0), 1):
                     fut = pool.submit(run, p)
                     running[fut] = ip
                     running_by_ip[ip] = used + 1
