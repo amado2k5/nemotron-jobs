@@ -110,6 +110,20 @@ def create_job():
     conn = db()
     _ensure_cols(conn)
     with _db_lock:
+        active = conn.execute(
+            "SELECT id,status FROM api_jobs WHERE caller_ip=?"
+            " AND status IN ('queued','in-progress') ORDER BY id DESC LIMIT 1",
+            (caller_ip,),
+        ).fetchone()
+    if active:
+        conn.close()
+        return jsonify({
+            "error": "one active request per IP",
+            "active_job": {"id": active[0], "status": active[1]},
+            "hint": f"Wait for job #{active[0]} to finish, or cancel it with "
+                    f"POST /api/jobs/{active[0]}/cancel, then resubmit.",
+        }), 429
+    with _db_lock:
         cur = conn.execute(
             "INSERT INTO api_jobs (title,author,prompt,machine,caller_ip,status,"
             "created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?)",
@@ -123,9 +137,11 @@ def create_job():
         "id": job_id,
         "status": "queued",
         "info": (
-            "Job queued. Fair-use rules: 3 inference slots total. "
-            "3+ IPs with pending work -> 1 slot each; 2 IPs -> 2 slots + 1; "
-            "1 IP -> all 3 slots. Jobs run up to 1 hour; if a job hits the "
+            "Job queued. Rules: ONE active request per IP — your next request "
+            "is accepted only after this one completes (done/timeout-completion/"
+            "failed) or is cancelled via POST /api/jobs/<id>/cancel. "
+            "3 inference slots shared across callers (one per IP). "
+            "Jobs run up to 1 hour; if a job hits the "
             "cap, partial work is pushed to github.com/" + REPO + " under "
             "outputs/ and you may resubmit to continue. Poll GET /api/jobs/"
             f"{job_id} for status: queued -> in-progress -> done | "
@@ -134,6 +150,34 @@ def create_job():
             "gh_issue. Dashboard: http://192.168.2.144:8787"
         ),
     }), 201
+
+
+@app.post("/api/jobs/<int:job_id>/cancel")
+def cancel_job(job_id):
+    caller = request.remote_addr or ""
+    conn = db()
+    _ensure_cols(conn)
+    with _db_lock:
+        row = conn.execute(
+            "SELECT caller_ip,status FROM api_jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        if not row:
+            conn.close()
+            return jsonify({"error": "not found"}), 404
+        if row[0] != caller:
+            conn.close()
+            return jsonify({"error": "only the submitting IP can cancel"}), 403
+        if row[1] not in ("queued", "in-progress"):
+            conn.close()
+            return jsonify({"error": f"job already {row[1]}"}), 409
+        conn.execute(
+            "UPDATE api_jobs SET status='cancelled', updated_at=? WHERE id=?",
+            (now(), job_id),
+        )
+        conn.commit()
+    conn.close()
+    log_event(f"job #{job_id} cancelled by {caller}")
+    return jsonify({"id": job_id, "status": "cancelled"})
 
 
 def _api_job_dict(row):

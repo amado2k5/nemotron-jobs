@@ -458,6 +458,14 @@ def process_api_job(conn, job):
     try:
         result, timed_out = ask_model(prompt, time.time() + JOB_TIMEOUT)
         result = result or "(empty response)"
+        # Caller may have cancelled while we were generating.
+        with _db_lock:
+            cur_status = conn.execute(
+                "SELECT status FROM api_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        if cur_status and cur_status[0] == "cancelled":
+            log_event(f"api job #{job_id} was cancelled mid-run; discarding result")
+            return
         if timed_out:
             note, _ = handle_timeout_output(
                 f"api-{job_id}", title, author, prompt, result, conn)
