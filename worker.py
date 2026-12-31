@@ -39,7 +39,7 @@ OUTPUT_DIR = os.environ.get(
 )
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-_db_lock = threading.Lock()
+_db_lock = threading.RLock()
 EVENTS_LOG = os.path.join(os.path.dirname(DB_PATH), "events.log")
 
 
