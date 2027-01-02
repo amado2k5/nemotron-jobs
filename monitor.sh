@@ -46,7 +46,7 @@ if ! pgrep -f "llama-server -m" >/dev/null; then
     --mmproj "$MODEL_DIR/mmproj-BF16.gguf" \
     -ngl 99 -c 131072 --parallel 3 --cont-batching --context-shift \
     --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
-    --port 8080 --host 127.0.0.1 >> llama-server.log 2>&1 </dev/null &
+    --metrics --port 8080 --host 127.0.0.1 >> llama-server.log 2>&1 </dev/null &
 fi
 
 # 3. wait for model ready (first mmap load from microSD is slow)
